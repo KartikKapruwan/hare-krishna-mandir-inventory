@@ -20,16 +20,14 @@ import {
   BookOpen,
   Sparkles,
   Plus,
-  Minus,
   Search,
   AlertTriangle,
   Download,
   History,
   LogOut,
   Edit3,
-  Trash2,
   Package,
-  IndianRupee,
+  FolderPlus,
   X,
   Check,
 } from 'lucide-react';
@@ -74,6 +72,7 @@ export default function App() {
   const [editingItem, setEditingItem] = useState(null);
   const [formData, setFormData] = useState({
     name: '',
+    author: 'Srila Prabhupada',
     category: 'Books',
     language: 'Hindi',
     price: '',
@@ -106,7 +105,17 @@ export default function App() {
       limit(50)
     );
     const unsubLogs = onSnapshot(logsQuery, (snapshot) => {
-      const list = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const list = snapshot.docs
+        .map((d) => ({ id: d.id, ...d.data() }))
+        .sort((a, b) => {
+          const timeA = a.timestamp?.toMillis
+            ? a.timestamp.toMillis()
+            : Date.now();
+          const timeB = b.timestamp?.toMillis
+            ? b.timestamp.toMillis()
+            : Date.now();
+          return timeB - timeA;
+        });
       setLogs(list);
     });
 
@@ -128,23 +137,26 @@ export default function App() {
 
   const handleLogout = () => signOut(auth);
 
-  // Summary Stats
+  // Dynamic Category & Low-Stock Summary Stats
   const stats = useMemo(() => {
-    const totalBooks = items
-      .filter((i) => i.category === 'Books')
-      .reduce((sum, i) => sum + (Number(i.stock) || 0), 0);
-    const totalOther = items
-      .filter((i) => i.category !== 'Books')
-      .reduce((sum, i) => sum + (Number(i.stock) || 0), 0);
-    const totalValue = items.reduce(
-      (sum, i) => sum + (Number(i.stock) || 0) * (Number(i.price) || 0),
-      0
-    );
+    const categoryStats = CATEGORIES.map((cat) => {
+      const catItems = items.filter((i) => i.category === cat);
+      const totalStock = catItems.reduce(
+        (sum, i) => sum + (Number(i.stock) || 0),
+        0
+      );
+      return {
+        name: cat,
+        totalStock,
+        itemCount: catItems.length,
+      };
+    });
+
     const lowStockCount = items.filter(
       (i) => Number(i.stock) <= Number(i.lowStockThreshold ?? 5)
     ).length;
 
-    return { totalBooks, totalOther, totalValue, lowStockCount };
+    return { categoryStats, lowStockCount };
   }, [items]);
 
   // Filtered Items
@@ -152,6 +164,7 @@ export default function App() {
     return items.filter((item) => {
       const matchesSearch =
         item.name?.toLowerCase().includes(searchTerm.toLowerCase()) ||
+        item.author?.toLowerCase().includes(searchTerm.toLowerCase()) ||
         item.language?.toLowerCase().includes(searchTerm.toLowerCase());
       const matchesCategory =
         selectedCategory === 'All' || item.category === selectedCategory;
@@ -169,6 +182,8 @@ export default function App() {
       setEditingItem(item);
       setFormData({
         name: item.name || '',
+        author:
+          item.author ?? (item.category === 'Books' ? 'Srila Prabhupada' : ''),
         category: item.category || 'Books',
         language: item.language || 'Hindi',
         price: item.price ?? '',
@@ -179,6 +194,7 @@ export default function App() {
       setEditingItem(null);
       setFormData({
         name: '',
+        author: 'Srila Prabhupada',
         category: 'Books',
         language: 'Hindi',
         price: '',
@@ -195,9 +211,15 @@ export default function App() {
     const cleanStock = Math.max(0, Number(formData.stock) || 0);
     const cleanPrice = Math.max(0, Number(formData.price) || 0);
     const cleanThreshold = Math.max(0, Number(formData.lowStockThreshold) || 0);
+    const singularCategory =
+      formData.category === 'Books' ? 'Book' : formData.category;
 
     const payload = {
       name: formData.name.trim(),
+      author:
+        formData.category === 'Books'
+          ? formData.author.trim() || 'Srila Prabhupada'
+          : '',
       category: formData.category,
       language: formData.category === 'Books' ? formData.language : 'N/A',
       price: cleanPrice,
@@ -213,8 +235,9 @@ export default function App() {
         await addDoc(collection(db, 'stockLogs'), {
           itemId: editingItem.id,
           itemName: payload.name,
+          category: payload.category,
           change: diff,
-          reason: 'Admin Edit',
+          reason: `${singularCategory} quantity edited`,
           updatedBy: user.email,
           timestamp: serverTimestamp(),
         });
@@ -225,8 +248,9 @@ export default function App() {
         await addDoc(collection(db, 'stockLogs'), {
           itemId: docRef.id,
           itemName: payload.name,
+          category: payload.category,
           change: cleanStock,
-          reason: 'Initial Stock Added',
+          reason: `${singularCategory} added`,
           updatedBy: user.email,
           timestamp: serverTimestamp(),
         });
@@ -236,38 +260,21 @@ export default function App() {
     setIsModalOpen(false);
   };
 
-  // Quick +1 / -1 Stock Adjustment
-  const handleQuickAdjust = async (item, delta) => {
-    const currentStock = Number(item.stock) || 0;
-    const newStock = currentStock + delta;
-    if (newStock < 0) return;
-
-    await updateDoc(doc(db, 'items', item.id), {
-      stock: newStock,
-      updatedAt: serverTimestamp(),
-    });
-
-    await addDoc(collection(db, 'stockLogs'), {
-      itemId: item.id,
-      itemName: item.name,
-      change: delta,
-      reason: delta > 0 ? 'Quick Restock (+1)' : 'Counter Sale / Out (-1)',
-      updatedBy: user.email,
-      timestamp: serverTimestamp(),
-    });
-  };
-
-  // Delete Item
+  // Delete Item (Ready for upcoming Edit screen update)
   const handleDeleteItem = async (item) => {
     if (!window.confirm(`Remove "${item.name}" from inventory permanently?`)) {
       return;
     }
+    const singularCategory =
+      item.category === 'Books' ? 'Book' : item.category || 'Item';
+
     await deleteDoc(doc(db, 'items', item.id));
     await addDoc(collection(db, 'stockLogs'), {
       itemId: item.id,
       itemName: item.name,
+      category: item.category || 'Other',
       change: -(Number(item.stock) || 0),
-      reason: 'Item Deleted',
+      reason: `${singularCategory} deleted`,
       updatedBy: user.email,
       timestamp: serverTimestamp(),
     });
@@ -277,6 +284,7 @@ export default function App() {
   const handleExportCSV = () => {
     const headers = [
       'Name',
+      'Author',
       'Category',
       'Language',
       'Price (INR)',
@@ -285,6 +293,7 @@ export default function App() {
     ];
     const rows = items.map((i) => [
       `"${(i.name || '').replace(/"/g, '""')}"`,
+      `"${(i.author || '').replace(/"/g, '""')}"`,
       `"${i.category || ''}"`,
       `"${i.language || 'N/A'}"`,
       i.price ?? 0,
@@ -324,7 +333,9 @@ export default function App() {
             <p className="text-xs uppercase tracking-widest text-gold font-semibold">
               Hare Krishna • Book & Item Seva
             </p>
-            <h1 className="text-2xl font-bold mt-1">Hare Krishna Mandir</h1>
+            <h1 className="text-2xl font-bold mt-1 text-white">
+              Hare Krishna Mandir
+            </h1>
             <p className="text-sm text-stone-300 mt-1">
               Admin Inventory Portal
             </p>
@@ -379,7 +390,7 @@ export default function App() {
 
   // ADMIN DASHBOARD
   return (
-    <div className="min-h-screen bg-cream pb-16">
+    <div className="min-h-screen bg-cream pb-16 text-left">
       {/* Top Devotional Header */}
       <header className="bg-peacock text-white border-b-4 border-saffron sticky top-0 z-20 shadow-md">
         <div className="max-w-6xl mx-auto px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
@@ -391,7 +402,7 @@ export default function App() {
               <p className="text-[11px] uppercase tracking-widest text-gold font-semibold">
                 Hare Krishna • Inventory Seva
               </p>
-              <h1 className="text-lg sm:text-xl font-bold leading-tight">
+              <h1 className="text-lg sm:text-xl font-bold leading-tight text-white">
                 Hare Krishna Mandir
               </h1>
             </div>
@@ -427,46 +438,52 @@ export default function App() {
       </header>
 
       <main className="max-w-6xl mx-auto px-4 pt-6 space-y-6">
-        {/* Summary Cards */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-          <div className="bg-sandalwood/70 border border-gold/40 rounded-xl p-4">
-            <div className="flex items-center justify-between text-peacock/70 text-xs font-semibold uppercase">
-              <span>Books in Stock</span>
-              <BookOpen className="w-4 h-4 text-saffron" />
-            </div>
-            <p className="text-2xl font-bold text-peacock mt-1">
-              {stats.totalBooks}
-            </p>
-            <p className="text-xs text-stone-500 mt-0.5">
-              {items.filter((i) => i.category === 'Books').length} titles
-            </p>
-          </div>
-
-          <div className="bg-sandalwood/70 border border-gold/40 rounded-xl p-4">
-            <div className="flex items-center justify-between text-peacock/70 text-xs font-semibold uppercase">
-              <span>Malas & Items</span>
-              <Package className="w-4 h-4 text-saffron" />
-            </div>
-            <p className="text-2xl font-bold text-peacock mt-1">
-              {stats.totalOther}
-            </p>
-            <p className="text-xs text-stone-500 mt-0.5">
-              {items.filter((i) => i.category !== 'Books').length} item types
-            </p>
-          </div>
-
-          <div className="bg-sandalwood/70 border border-gold/40 rounded-xl p-4">
-            <div className="flex items-center justify-between text-peacock/70 text-xs font-semibold uppercase">
-              <span>Stock Value</span>
-              <IndianRupee className="w-4 h-4 text-saffron" />
-            </div>
-            <p className="text-2xl font-bold text-peacock mt-1">
-              ₹{stats.totalValue.toLocaleString('en-IN')}
-            </p>
-            <p className="text-xs text-stone-500 mt-0.5">Estimated total</p>
-          </div>
+        {/* Dynamic Category Summary Cards + Alerts + Add Category */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4">
+          {stats.categoryStats.map((catStat) => {
+            const isActiveFilter = selectedCategory === catStat.name;
+            const isBookCat = catStat.name === 'Books';
+            return (
+              <button
+                key={catStat.name}
+                type="button"
+                onClick={() => {
+                  setActiveTab('inventory');
+                  setSelectedCategory(isActiveFilter ? 'All' : catStat.name);
+                }}
+                className={`text-left border rounded-xl p-4 transition cursor-pointer ${
+                  isActiveFilter
+                    ? 'bg-sandalwood border-peacock ring-2 ring-peacock/20'
+                    : 'bg-sandalwood/70 border-gold/40 hover:border-saffron'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 text-peacock/70 text-xs font-semibold uppercase">
+                  <span className="truncate">{catStat.name}</span>
+                  {isBookCat ? (
+                    <BookOpen className="w-4 h-4 text-saffron shrink-0" />
+                  ) : (
+                    <Package className="w-4 h-4 text-saffron shrink-0" />
+                  )}
+                </div>
+                <p className="text-2xl font-bold text-peacock mt-1">
+                  {catStat.totalStock}
+                </p>
+                <p className="text-xs text-stone-500 mt-0.5">
+                  {catStat.itemCount}{' '}
+                  {isBookCat
+                    ? catStat.itemCount === 1
+                      ? 'title'
+                      : 'titles'
+                    : catStat.itemCount === 1
+                    ? 'item'
+                    : 'items'}
+                </p>
+              </button>
+            );
+          })}
 
           <button
+            type="button"
             onClick={() => {
               setActiveTab('inventory');
               setShowLowStockOnly(!showLowStockOnly);
@@ -479,7 +496,7 @@ export default function App() {
           >
             <div className="flex items-center justify-between text-amber-800 text-xs font-semibold uppercase">
               <span>Low Stock Alerts</span>
-              <AlertTriangle className="w-4 h-4 text-amber-600" />
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
             </div>
             <p className="text-2xl font-bold text-amber-900 mt-1">
               {stats.lowStockCount}
@@ -488,6 +505,24 @@ export default function App() {
               {showLowStockOnly
                 ? 'Showing low stock (tap to reset)'
                 : 'Tap to filter'}
+            </p>
+          </button>
+
+          {/* Add Category Card (UI placeholder — functionality coming later) */}
+          <button
+            type="button"
+            onClick={() => {}}
+            className="text-left bg-sandalwood/70 border border-dashed border-gold hover:border-saffron rounded-xl p-4 transition cursor-pointer"
+          >
+            <div className="flex items-center justify-between text-peacock/70 text-xs font-semibold uppercase">
+              <span>Categories</span>
+              <FolderPlus className="w-4 h-4 text-saffron shrink-0" />
+            </div>
+            <p className="text-lg font-bold text-peacock mt-1.5">
+              + Add Category
+            </p>
+            <p className="text-xs text-stone-500 mt-0.5">
+              {CATEGORIES.length} active categories
             </p>
           </button>
         </div>
@@ -520,34 +555,33 @@ export default function App() {
         {/* TAB 1: INVENTORY LIST */}
         {activeTab === 'inventory' && (
           <div className="space-y-4">
-            {/* Search & Category Filter Bar */}
-            <div className="flex flex-col sm:flex-row gap-3">
+            {/* Search & Reset Filter Bar */}
+            <div className="flex items-center gap-2.5">
               <div className="relative flex-1">
-                <Search className="w-4 h-4 text-stone-400 absolute left-3.5 top-3" />
+                <Search className="w-4 h-4 text-stone-400 absolute left-3.5 top-2.5" />
                 <input
                   type="text"
                   value={searchTerm}
                   onChange={(e) => setSearchTerm(e.target.value)}
-                  placeholder="Search book title, tulsi mala, or language..."
+                  placeholder="Search book title, author, tulsi mala, or language..."
                   className="w-full pl-10 pr-4 py-2 rounded-lg border border-stone-300 bg-white focus:outline-none focus:border-saffron text-sm"
                 />
               </div>
 
-              <div className="flex gap-1.5 overflow-x-auto pb-1">
-                {['All', ...CATEGORIES].map((cat) => (
-                  <button
-                    key={cat}
-                    onClick={() => setSelectedCategory(cat)}
-                    className={`px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition cursor-pointer ${
-                      selectedCategory === cat
-                        ? 'bg-peacock text-white'
-                        : 'bg-sandalwood text-stone-700 hover:bg-gold/30'
-                    }`}
-                  >
-                    {cat}
-                  </button>
-                ))}
-              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedCategory('All');
+                  setShowLowStockOnly(false);
+                }}
+                className={`px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition cursor-pointer ${
+                  selectedCategory === 'All' && !showLowStockOnly
+                    ? 'bg-peacock text-white shadow-xs'
+                    : 'bg-sandalwood text-peacock border border-gold/50 hover:bg-gold/30'
+                }`}
+              >
+                All ({items.length})
+              </button>
             </div>
 
             {/* Empty State */}
@@ -567,93 +601,72 @@ export default function App() {
               </div>
             ) : (
               /* Responsive Item Cards */
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                 {filteredItems.map((item) => {
                   const isLow =
                     Number(item.stock) <= Number(item.lowStockThreshold ?? 5);
+                  const displayAuthor =
+                    item.category === 'Books'
+                      ? item.author || 'Srila Prabhupada'
+                      : item.author;
+
                   return (
                     <div
                       key={item.id}
-                      className={`bg-white rounded-xl p-4 border shadow-xs flex items-center justify-between gap-3 ${
-                        isLow
-                          ? 'border-amber-400 bg-amber-50/30'
-                          : 'border-stone-200'
-                      }`}
+                      className="bg-white rounded-xl p-4 border border-gold/40 hover:border-gold shadow-xs flex items-center justify-between gap-4 text-left transition hover:shadow-sm"
                     >
-                      <div className="min-w-0 flex-1">
+                      <div className="min-w-0 flex-1 text-left">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-sandalwood text-peacock">
+                          <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-md bg-sandalwood text-peacock">
                             {item.category}
                           </span>
                           {item.category === 'Books' &&
                             item.language !== 'N/A' && (
-                              <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-saffron/10 text-saffronDark">
+                              <span className="text-[11px] font-medium px-2.5 py-0.5 rounded-md bg-saffron/10 text-saffronDark">
                                 {item.language}
                               </span>
                             )}
-                          {isLow && (
-                            <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-amber-100 text-amber-800">
-                              Low Stock
-                            </span>
-                          )}
                         </div>
 
-                        <h3 className="font-bold text-stone-900 text-base mt-1.5 truncate">
+                        <h3 className="font-bold text-stone-900 text-base mt-2 truncate text-left">
                           {item.name}
                         </h3>
 
-                        <div className="flex items-center gap-3 mt-1 text-xs text-stone-500">
-                          <span>Price: ₹{item.price || 0}</span>
-                          <span>•</span>
-                          <span>Alert at ≤ {item.lowStockThreshold ?? 5}</span>
-                        </div>
+                        {displayAuthor && (
+                          <p className="text-xs italic text-stone-600 mt-0.5 truncate text-left">
+                            by {displayAuthor}
+                          </p>
+                        )}
 
-                        <div className="flex items-center gap-2 mt-2.5">
+                        <div className="flex items-center justify-between mt-3 pt-2.5 border-t border-stone-100">
+                          <span className="text-xs font-medium text-stone-600">
+                            Price:{' '}
+                            <span className="font-semibold text-stone-800">
+                              ₹{item.price || 0}
+                            </span>
+                          </span>
+
                           <button
                             onClick={() => openModal(item)}
-                            className="inline-flex items-center gap-1 text-xs font-medium text-peacock hover:underline cursor-pointer"
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-peacock hover:text-saffron transition cursor-pointer"
                           >
                             <Edit3 className="w-3.5 h-3.5" /> Edit
-                          </button>
-                          <span className="text-stone-300">|</span>
-                          <button
-                            onClick={() => handleDeleteItem(item)}
-                            className="inline-flex items-center gap-1 text-xs font-medium text-red-600 hover:underline cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" /> Delete
                           </button>
                         </div>
                       </div>
 
-                      {/* Quick Stock Stepper */}
-                      <div className="flex flex-col items-center bg-sandalwood/60 border border-gold/40 rounded-xl p-2 shrink-0">
-                        <span className="text-[10px] uppercase font-bold text-stone-500">
+                      {/* Stock Count Display */}
+                      <div className="flex flex-col items-center justify-center bg-sandalwood/70 border border-gold/40 rounded-xl px-4 py-3 shrink-0 min-w-[84px] self-stretch">
+                        <span className="text-[10px] uppercase tracking-wider font-bold text-stone-500">
                           In Stock
                         </span>
                         <span
-                          className={`text-xl font-extrabold my-0.5 ${
+                          className={`text-2xl font-extrabold mt-1 ${
                             isLow ? 'text-amber-700' : 'text-peacock'
                           }`}
                         >
                           {item.stock}
                         </span>
-                        <div className="flex items-center gap-1.5 mt-1">
-                          <button
-                            onClick={() => handleQuickAdjust(item, -1)}
-                            disabled={Number(item.stock) <= 0}
-                            className="w-8 h-8 rounded-lg bg-white border border-stone-300 hover:bg-red-50 hover:border-red-300 disabled:opacity-40 flex items-center justify-center text-stone-700 cursor-pointer"
-                            title="Deduct 1"
-                          >
-                            <Minus className="w-4 h-4" />
-                          </button>
-                          <button
-                            onClick={() => handleQuickAdjust(item, 1)}
-                            className="w-8 h-8 rounded-lg bg-saffron hover:bg-saffronDark text-white flex items-center justify-center shadow-xs cursor-pointer"
-                            title="Add 1"
-                          >
-                            <Plus className="w-4 h-4" />
-                          </button>
-                        </div>
                       </div>
                     </div>
                   );
@@ -665,51 +678,87 @@ export default function App() {
 
         {/* TAB 2: ACTIVITY LOGS */}
         {activeTab === 'logs' && (
-          <div className="bg-white border border-stone-200 rounded-xl overflow-hidden">
-            {logs.length === 0 ? (
-              <p className="p-8 text-center text-sm text-stone-500">
-                No stock updates recorded yet.
+          <div className="space-y-3 text-left">
+            {/* Activity Sub-Header Bar */}
+            <div className="flex items-center justify-between gap-3">
+              <p className="text-xs sm:text-sm font-medium text-stone-600">
+                Showing last {logs.length} activities
               </p>
-            ) : (
-              <div className="divide-y divide-stone-100">
-                {logs.map((log) => (
-                  <div
-                    key={log.id}
-                    className="p-3.5 flex items-center justify-between gap-3 text-sm"
-                  >
-                    <div>
-                      <p className="font-semibold text-stone-800">
-                        {log.itemName}
-                      </p>
-                      <p className="text-xs text-stone-500">
-                        {log.reason} • {log.updatedBy}
-                      </p>
-                    </div>
-                    <div className="text-right">
-                      <span
-                        className={`inline-block font-bold px-2.5 py-0.5 rounded-full text-xs ${
-                          log.change > 0
-                            ? 'bg-emerald-100 text-emerald-800'
-                            : 'bg-amber-100 text-amber-800'
-                        }`}
+
+              <button
+                type="button"
+                onClick={() => {}}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sandalwood hover:bg-gold/30 border border-gold/50 text-peacock text-xs font-semibold transition cursor-pointer"
+                title="Download all activity logs (coming soon)"
+              >
+                <Download className="w-3.5 h-3.5 text-saffron" />
+                <span>Download All</span>
+              </button>
+            </div>
+
+            <div className="bg-white border border-stone-200 rounded-xl overflow-hidden">
+              {logs.length === 0 ? (
+                <p className="p-8 text-center text-sm text-stone-500">
+                  No stock updates recorded yet.
+                </p>
+              ) : (
+                <div className="divide-y divide-stone-100">
+                  {logs.map((log) => {
+                    const matchedItem = items.find((i) => i.id === log.itemId);
+                    const rawCategory =
+                      log.category || matchedItem?.category || 'Book';
+                    const catLabel =
+                      rawCategory === 'Books' ? 'Book' : rawCategory;
+
+                    let actionText = log.reason;
+                    if (log.reason === 'Initial Stock Added') {
+                      actionText = `${catLabel} added`;
+                    } else if (log.reason === 'Admin Edit') {
+                      actionText = `${catLabel} quantity edited`;
+                    } else if (log.reason === 'Item Deleted') {
+                      actionText = `${catLabel} deleted`;
+                    }
+
+                    return (
+                      <div
+                        key={log.id}
+                        className="p-3.5 flex items-center justify-between gap-3 text-sm"
                       >
-                        {log.change > 0 ? `+${log.change}` : log.change}
-                      </span>
-                      <p className="text-[11px] text-stone-400 mt-0.5">
-                        {log.timestamp?.toDate
-                          ? log.timestamp.toDate().toLocaleString('en-IN', {
-                              day: '2-digit',
-                              month: 'short',
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })
-                          : 'Just now'}
-                      </p>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
+                        <div>
+                          <p className="font-semibold text-stone-800">
+                            {log.itemName}
+                          </p>
+                          <p className="text-xs text-stone-500 mt-0.5">
+                            {actionText} by Admin ({log.updatedBy})
+                          </p>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <span
+                            className={`inline-block font-bold px-2.5 py-0.5 rounded-full text-xs ${
+                              log.change > 0
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-amber-100 text-amber-800'
+                            }`}
+                          >
+                            {log.change > 0 ? `+${log.change}` : log.change}
+                          </span>
+                          <p className="text-[11px] text-stone-400 mt-0.5">
+                            {log.timestamp?.toDate
+                              ? log.timestamp.toDate().toLocaleString('en-IN', {
+                                  day: '2-digit',
+                                  month: 'short',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })
+                              : 'Just now'}
+                          </p>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
         )}
       </main>
@@ -717,9 +766,9 @@ export default function App() {
       {/* ADD / EDIT MODAL */}
       {isModalOpen && (
         <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
-          <div className="bg-cream border-2 border-gold rounded-2xl w-full max-w-md shadow-2xl overflow-hidden">
+          <div className="bg-cream border-2 border-gold rounded-2xl w-full max-w-md shadow-2xl overflow-hidden text-left">
             <div className="bg-peacock text-white px-5 py-3.5 flex items-center justify-between">
-              <h2 className="font-bold text-base">
+              <h2 className="font-bold text-base text-white">
                 {editingItem ? 'Edit Inventory Item' : 'Add New Book or Item'}
               </h2>
               <button
@@ -746,6 +795,23 @@ export default function App() {
                   className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-sm focus:outline-none focus:border-saffron"
                 />
               </div>
+
+              {formData.category === 'Books' && (
+                <div>
+                  <label className="block text-xs font-bold text-peacock uppercase mb-1">
+                    Author
+                  </label>
+                  <input
+                    type="text"
+                    value={formData.author}
+                    onChange={(e) =>
+                      setFormData({ ...formData, author: e.target.value })
+                    }
+                    placeholder="e.g. Srila Prabhupada"
+                    className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-sm focus:outline-none focus:border-saffron"
+                  />
+                </div>
+              )}
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
