@@ -1,18 +1,27 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import {
   signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  updateProfile,
+  sendEmailVerification,
+  sendPasswordResetEmail,
   onAuthStateChanged,
   signOut,
 } from 'firebase/auth';
 import {
   collection,
   addDoc,
+  setDoc,
   updateDoc,
   doc,
   onSnapshot,
   query,
   orderBy,
   limit,
+  where,
+  getDocs,
+  runTransaction,
+  Timestamp,
   serverTimestamp,
   writeBatch,
 } from 'firebase/firestore';
@@ -30,10 +39,23 @@ import {
   FolderPlus,
   Trash2,
   TrendingDown,
+  FileSpreadsheet,
+  FileText,
+  MailCheck,
+  ShieldAlert,
+  UserCheck,
+  Users,
+  Bell,
+  RefreshCw,
+  Clock,
+  KeyRound,
+  ArrowLeft,
   X,
   Check,
 } from 'lucide-react';
 import { auth, db } from './firebase';
+
+const ADMIN_EMAILS = ['admin@harekrishnamandir.com', 'admin@hkm.com'];
 
 const DEFAULT_CATEGORIES = [
   'Books',
@@ -52,12 +74,50 @@ const LANGUAGES = [
   'N/A',
 ];
 
+const getLocalDateInputString = (dateObj = new Date()) => {
+  const year = dateObj.getFullYear();
+  const month = String(dateObj.getMonth() + 1).padStart(2, '0');
+  const day = String(dateObj.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
+const escapeXml = (val) =>
+  String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+
+const escapeHtml = (val) =>
+  String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+
 export default function App() {
   const [user, setUser] = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
-  const [email, setEmail] = useState('admin@harekrishnamandir.com');
+  const [emailVerified, setEmailVerified] = useState(false);
+
+  // Auth Form State (Sign In vs Sign Up vs Forgot Password)
+  const [authMode, setAuthMode] = useState('login'); // 'login' | 'signup' | 'forgot'
+  const [fullName, setFullName] = useState('');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [loginError, setLoginError] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [fieldErrors, setFieldErrors] = useState({});
+  const [resetSuccessMessage, setResetSuccessMessage] = useState('');
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+
+  // Verification & User Profile / Role State
+  const [verificationMessage, setVerificationMessage] = useState('');
+  const [checkingVerification, setCheckingVerification] = useState(false);
+  const [userProfile, setUserProfile] = useState(null);
+  const [profileLoading, setProfileLoading] = useState(true);
+  const [allUsers, setAllUsers] = useState([]);
+  const [isUsersModalOpen, setIsUsersModalOpen] = useState(false);
 
   // Inventory, Categories & Logs State
   const [items, setItems] = useState([]);
@@ -73,6 +133,8 @@ export default function App() {
   // Add / Edit Item Modal
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState(null);
+  const [isSavingItem, setIsSavingItem] = useState(false);
+  const [itemModalError, setItemModalError] = useState('');
   const [formData, setFormData] = useState({
     name: '',
     author: '',
@@ -88,12 +150,12 @@ export default function App() {
   const [salesItem, setSalesItem] = useState(null);
   const [salesCount, setSalesCount] = useState('');
   const [salesError, setSalesError] = useState('');
+  const [isSavingSales, setIsSavingSales] = useState(false);
 
   // Main Add / Edit Category Popup State
   const [isCategoryModalOpen, setIsCategoryModalOpen] = useState(false);
   const [editingCategoryName, setEditingCategoryName] = useState(null);
   const [newCategoryName, setNewCategoryName] = useState('');
-  // [{ name: '', details: '', originalName: '' }]
   const [subCategories, setSubCategories] = useState([]);
   const [categoryError, setCategoryError] = useState('');
 
@@ -107,18 +169,129 @@ export default function App() {
   const [categoryToDelete, setCategoryToDelete] = useState(null);
   const [itemToDelete, setItemToDelete] = useState(null);
 
+  // Download Activity Excel Modal State
+  const [isDownloadModalOpen, setIsDownloadModalOpen] = useState(false);
+  const [dateFrom, setDateFrom] = useState(() => {
+    const d = new Date();
+    d.setDate(d.getDate() - 30);
+    return getLocalDateInputString(d);
+  });
+  const [dateTo, setDateTo] = useState(() => getLocalDateInputString());
+  const [downloadError, setDownloadError] = useState('');
+  const [isDownloadingLogs, setIsDownloadingLogs] = useState(false);
+
+  // Export Stock Modal State
+  const [isExportStockModalOpen, setIsExportStockModalOpen] = useState(false);
+  const [exportCategory, setExportCategory] = useState('All');
+  const [exportSubCategory, setExportSubCategory] = useState('All');
+  const [exportFormat, setExportFormat] = useState('excel');
+  const [exportError, setExportError] = useState('');
+
+  const isPrimaryAdmin = ADMIN_EMAILS.includes(
+    (user?.email || '').trim().toLowerCase()
+  );
+  const isAdmin =
+    isPrimaryAdmin ||
+    (userProfile?.role === 'admin' && userProfile?.status === 'approved');
+  const isApprovedUser =
+    isAdmin || (emailVerified && userProfile?.status === 'approved');
+
+  // Live reference to the currently selected salesItem (reflects real-time updates)
+  const liveSalesItem = useMemo(() => {
+    if (!salesItem) return null;
+    return items.find((i) => i.id === salesItem.id) || salesItem;
+  }, [items, salesItem]);
+
+  // Password rule checks (matching Firebase Console password policy)
+  const passwordChecks = useMemo(
+    () => ({
+      minLength: password.length >= 6,
+      uppercase: /[A-Z]/.test(password),
+      lowercase: /[a-z]/.test(password),
+      number: /[0-9]/.test(password),
+      special: /[^A-Za-z0-9]/.test(password),
+    }),
+    [password]
+  );
+
   // Listen to Auth state
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
       setUser(currentUser);
+      setEmailVerified(Boolean(currentUser?.emailVerified));
+      if (!currentUser) {
+        setUserProfile(null);
+        setProfileLoading(false);
+      } else {
+        setProfileLoading(true);
+      }
       setAuthLoading(false);
     });
     return () => unsubscribe();
   }, []);
 
-  // Listen to Live Inventory, Categories & Logs when logged in
+  // Listen to Current User's Firestore Profile (`users/{uid}`)
   useEffect(() => {
     if (!user) return;
+
+    const userDocRef = doc(db, 'users', user.uid);
+    const unsubProfile = onSnapshot(
+      userDocRef,
+      async (snap) => {
+        if (snap.exists()) {
+          setUserProfile({ id: snap.id, ...snap.data() });
+          setProfileLoading(false);
+        } else {
+          const initialProfile = {
+            name:
+              user.displayName ||
+              (isPrimaryAdmin
+                ? 'Mandir Admin'
+                : user.email?.split('@')[0] || 'User'),
+            email: user.email || '',
+            role: isPrimaryAdmin ? 'admin' : 'user',
+            status: isPrimaryAdmin ? 'approved' : 'unrequested',
+            emailVerified: Boolean(user.emailVerified),
+            createdAt: serverTimestamp(),
+          };
+          try {
+            await setDoc(userDocRef, initialProfile);
+          } catch (err) {
+            setUserProfile(initialProfile);
+            setProfileLoading(false);
+          }
+        }
+      },
+      () => {
+        setProfileLoading(false);
+      }
+    );
+
+    return () => unsubProfile();
+  }, [user, isPrimaryAdmin]);
+
+  // Admin Listener for All Registered Users / Access Requests
+  useEffect(() => {
+    if (!user || !isAdmin) {
+      setAllUsers([]);
+      return;
+    }
+
+    const usersQuery = query(
+      collection(db, 'users'),
+      orderBy('createdAt', 'desc')
+    );
+    const unsubAllUsers = onSnapshot(usersQuery, (snapshot) => {
+      const list = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+      setAllUsers(list);
+    });
+
+    return () => unsubAllUsers();
+  }, [user, isAdmin]);
+
+  // Listen to Live Inventory, Categories & Logs ONLY once approved
+  useEffect(() => {
+    if (!user || !isApprovedUser) return;
 
     const itemsQuery = query(collection(db, 'items'), orderBy('name', 'asc'));
     const unsubItems = onSnapshot(itemsQuery, (snapshot) => {
@@ -135,32 +308,53 @@ export default function App() {
       setCustomCategoryDocs(list);
     });
 
-    const logsQuery = query(
-      collection(db, 'stockLogs'),
-      orderBy('timestamp', 'desc'),
-      limit(50)
-    );
-    const unsubLogs = onSnapshot(logsQuery, (snapshot) => {
-      const list = snapshot.docs
-        .map((d) => ({ id: d.id, ...d.data() }))
-        .sort((a, b) => {
-          const timeA = a.timestamp?.toMillis
-            ? a.timestamp.toMillis()
-            : Date.now();
-          const timeB = b.timestamp?.toMillis
-            ? b.timestamp.toMillis()
-            : Date.now();
-          return timeB - timeA;
-        });
-      setLogs(list);
-    });
+    let unsubLogs = () => {};
+    if (isAdmin) {
+      const logsQuery = query(
+        collection(db, 'stockLogs'),
+        orderBy('timestamp', 'desc'),
+        limit(50)
+      );
+      unsubLogs = onSnapshot(logsQuery, (snapshot) => {
+        const list = snapshot.docs
+          .map((d) => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => {
+            const timeA = a.timestamp?.toMillis
+              ? a.timestamp.toMillis()
+              : Date.now();
+            const timeB = b.timestamp?.toMillis
+              ? b.timestamp.toMillis()
+              : Date.now();
+            return timeB - timeA;
+          });
+        setLogs(list);
+      });
+    }
 
     return () => {
       unsubItems();
       unsubCategories();
       unsubLogs();
     };
-  }, [user]);
+  }, [user, isApprovedUser, isAdmin]);
+
+  // Ensure non-admins stay on Inventory tab
+  useEffect(() => {
+    if (!isAdmin && activeTab !== 'inventory') {
+      setActiveTab('inventory');
+    }
+  }, [isAdmin, activeTab]);
+
+  // Pending Access Requests for Admin Alert
+  const pendingUsers = useMemo(
+    () =>
+      allUsers.filter(
+        (u) =>
+          !ADMIN_EMAILS.includes((u.email || '').trim().toLowerCase()) &&
+          u.status === 'pending'
+      ),
+    [allUsers]
+  );
 
   // Set of soft-deleted or renamed-away category names (lowercase)
   const deletedCategorySet = useMemo(() => {
@@ -232,17 +426,677 @@ export default function App() {
     return { categories: merged, subCategoriesByCategory: subMap };
   }, [customCategoryDocs, visibleItems, deletedCategorySet]);
 
-  const handleLogin = async (e) => {
+  // Handle Sign In, Sign Up, or Password Reset with Mandatory Validation First
+  const handleAuthSubmit = async (e) => {
     e.preventDefault();
-    setLoginError('');
+    setAuthError('');
+    setFieldErrors({});
+    setResetSuccessMessage('');
+    setVerificationMessage('');
+
+    const trimmedName = fullName.trim();
+    const trimmedEmail = email.trim();
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    const errors = {};
+
+    if (authMode === 'forgot') {
+      if (!trimmedEmail) {
+        errors.email = true;
+        setFieldErrors(errors);
+        setAuthError('Please enter your Email Address.');
+        return;
+      }
+      if (!emailRegex.test(trimmedEmail)) {
+        errors.email = true;
+        setFieldErrors(errors);
+        setAuthError('Please enter a valid email address.');
+        return;
+      }
+
+      setAuthSubmitting(true);
+      try {
+        await sendPasswordResetEmail(auth, trimmedEmail);
+        setResetSuccessMessage(
+          `Password reset link sent to ${trimmedEmail}. Please check your inbox (and Spam/Junk folder) to set a new password.`
+        );
+      } catch (err) {
+        if (err.code === 'auth/user-not-found') {
+          setAuthError('No account found with this email address.');
+        } else if (err.code === 'auth/invalid-email') {
+          setAuthError('Please enter a valid email address.');
+        } else {
+          setAuthError(err.message || 'Unable to send reset link.');
+        }
+      } finally {
+        setAuthSubmitting(false);
+      }
+      return;
+    }
+
+    if (authMode === 'login') {
+      if (!trimmedEmail) errors.email = true;
+      if (!password) errors.password = true;
+
+      if (Object.keys(errors).length > 0) {
+        setFieldErrors(errors);
+        if (errors.email && errors.password) {
+          setAuthError('Please enter your Email Address and Password.');
+        } else if (errors.email) {
+          setAuthError('Please enter your Email Address.');
+        } else {
+          setAuthError('Please enter your Password.');
+        }
+        return;
+      }
+
+      if (!emailRegex.test(trimmedEmail)) {
+        setFieldErrors({ email: true });
+        setAuthError('Please enter a valid email address.');
+        return;
+      }
+
+      setAuthSubmitting(true);
+      try {
+        const cred = await signInWithEmailAndPassword(
+          auth,
+          trimmedEmail,
+          password
+        );
+        setEmailVerified(Boolean(cred.user.emailVerified));
+      } catch (err) {
+        if (
+          err.code === 'auth/invalid-credential' ||
+          err.code === 'auth/user-not-found' ||
+          err.code === 'auth/wrong-password'
+        ) {
+          setAuthError(
+            'Invalid email or password. If you are a new user, please switch to the "Sign Up" tab to register first.'
+          );
+        } else if (err.code === 'auth/invalid-email') {
+          setAuthError('Please enter a valid email address.');
+        } else if (err.code === 'auth/too-many-requests') {
+          setAuthError(
+            'Too many failed attempts. Please wait a few minutes or reset your password.'
+          );
+        } else {
+          setAuthError(err.message || 'Sign in failed. Please try again.');
+        }
+      } finally {
+        setAuthSubmitting(false);
+      }
+      return;
+    }
+
+    // authMode === 'signup'
+    if (!trimmedName) errors.fullName = true;
+    if (!trimmedEmail) errors.email = true;
+    if (!password) errors.password = true;
+
+    if (Object.keys(errors).length > 0) {
+      setFieldErrors(errors);
+      const missing = [];
+      if (errors.fullName) missing.push('Full Name');
+      if (errors.email) missing.push('Email Address');
+      if (errors.password) missing.push('Password');
+      setAuthError(`Please enter ${missing.join(', ')}.`);
+      return;
+    }
+
+    if (!emailRegex.test(trimmedEmail)) {
+      setFieldErrors({ email: true });
+      setAuthError('Please enter a valid email address.');
+      return;
+    }
+
+    if (
+      !passwordChecks.minLength ||
+      !passwordChecks.uppercase ||
+      !passwordChecks.lowercase ||
+      !passwordChecks.number ||
+      !passwordChecks.special
+    ) {
+      setFieldErrors({ password: true });
+      setAuthError(
+        'Password must be at least 6 characters and include an uppercase letter, a lowercase letter, a number, and a special character.'
+      );
+      return;
+    }
+
+    setAuthSubmitting(true);
     try {
-      await signInWithEmailAndPassword(auth, email.trim(), password);
+      const cred = await createUserWithEmailAndPassword(
+        auth,
+        trimmedEmail,
+        password
+      );
+      await updateProfile(cred.user, { displayName: trimmedName });
+      await setDoc(doc(db, 'users', cred.user.uid), {
+        name: trimmedName,
+        email: trimmedEmail,
+        role: 'user',
+        status: 'unrequested',
+        emailVerified: false,
+        createdAt: serverTimestamp(),
+      });
+      await sendEmailVerification(cred.user);
+      setEmailVerified(false);
+      setVerificationMessage(
+        `Registration successful! A verification link has been sent to ${trimmedEmail}. Please verify your email address to continue.`
+      );
     } catch (err) {
-      setLoginError(err.code || err.message);
+      if (err.code === 'auth/email-already-in-use') {
+        setFieldErrors({ email: true });
+        setAuthError(
+          'This email is already registered. Please switch to the "Sign In" tab.'
+        );
+      } else if (err.code === 'auth/invalid-email') {
+        setFieldErrors({ email: true });
+        setAuthError('Please enter a valid email address.');
+      } else if (err.code === 'auth/weak-password') {
+        setFieldErrors({ password: true });
+        setAuthError('Password is too weak. Please meet all password rules.');
+      } else {
+        setAuthError(err.message || 'Registration failed. Please try again.');
+      }
+    } finally {
+      setAuthSubmitting(false);
     }
   };
 
-  const handleLogout = () => signOut(auth);
+  // Check if user clicked the verification link in their inbox
+  const handleCheckVerification = async () => {
+    if (!auth.currentUser) return;
+    setCheckingVerification(true);
+    setVerificationMessage('');
+    try {
+      await auth.currentUser.reload();
+      const verified = Boolean(auth.currentUser.emailVerified);
+      setEmailVerified(verified);
+      if (verified) {
+        await updateDoc(doc(db, 'users', auth.currentUser.uid), {
+          emailVerified: true,
+        });
+      } else {
+        setVerificationMessage(
+          'Your email is not verified yet. Please open the link sent to your inbox (check Spam/Junk too), then click "I\'ve Verified My Email" again.'
+        );
+      }
+    } catch (err) {
+      setVerificationMessage(err.message);
+    } finally {
+      setCheckingVerification(false);
+    }
+  };
+
+  // Resend verification link
+  const handleResendVerification = async () => {
+    if (!auth.currentUser) return;
+    try {
+      await sendEmailVerification(auth.currentUser);
+      setVerificationMessage(
+        `A fresh verification email has been sent to ${auth.currentUser.email}.`
+      );
+    } catch (err) {
+      setVerificationMessage(err.message);
+    }
+  };
+
+  // User sends access request to Admin
+  const handleRequestAccess = async () => {
+    if (!user) return;
+    await updateDoc(doc(db, 'users', user.uid), {
+      status: 'pending',
+      emailVerified: true,
+      requestedAt: serverTimestamp(),
+    });
+  };
+
+  // Admin approves or rejects/revokes a user
+  const handleUpdateUserStatus = async (targetUser, newStatus) => {
+    await updateDoc(doc(db, 'users', targetUser.id), {
+      status: newStatus,
+      reviewedBy: user.email,
+      reviewedAt: serverTimestamp(),
+    });
+  };
+
+  const handleLogout = () => {
+    setFullName('');
+    setEmail('');
+    setPassword('');
+    setAuthMode('login');
+    setVerificationMessage('');
+    setResetSuccessMessage('');
+    setAuthError('');
+    setFieldErrors({});
+    signOut(auth);
+  };
+
+  // Format a stockLog entry cleanly for UI & Excel export
+  const formatActivityAction = (log) => {
+    const matchedItem = items.find((i) => i.id === log.itemId);
+    const rawCategory = log.category || matchedItem?.category || 'Book';
+    const catLabel = rawCategory === 'Books' ? 'Book' : rawCategory;
+
+    let actionText = log.reason || 'Updated';
+    if (log.reason === 'Initial Stock Added') {
+      actionText = `${catLabel} added`;
+    } else if (log.reason === 'Admin Edit') {
+      actionText = `${catLabel} quantity edited`;
+    } else if (log.reason === 'Item Deleted') {
+      actionText = `${catLabel} deleted`;
+    }
+
+    const changeSuffix =
+      typeof log.change === 'number' && log.change !== 0
+        ? ` (${log.change > 0 ? `+${log.change}` : log.change})`
+        : '';
+
+    return {
+      actionText,
+      fullWhatUpdated: `${
+        log.itemName ? `${log.itemName} — ` : ''
+      }${actionText}${changeSuffix}`,
+    };
+  };
+
+  // Open Download Activity Modal
+  const openDownloadModal = () => {
+    const today = new Date();
+    const thirtyDaysAgo = new Date();
+    thirtyDaysAgo.setDate(today.getDate() - 30);
+    setDateFrom(getLocalDateInputString(thirtyDaysAgo));
+    setDateTo(getLocalDateInputString(today));
+    setDownloadError('');
+    setIsDownloadModalOpen(true);
+  };
+
+  // Download Filtered Recent Activity as an Excel (.xls) File
+  const handleDownloadActivityExcel = async (e) => {
+    e.preventDefault();
+    setDownloadError('');
+
+    if (!dateFrom || !dateTo) {
+      setDownloadError('Please select both Date From and Date To.');
+      return;
+    }
+
+    if (dateFrom > dateTo) {
+      setDownloadError('"Date From" cannot be after "Date To".');
+      return;
+    }
+
+    setIsDownloadingLogs(true);
+    try {
+      const [fromY, fromM, fromD] = dateFrom.split('-').map(Number);
+      const [toY, toM, toD] = dateTo.split('-').map(Number);
+
+      const startDate = new Date(fromY, fromM - 1, fromD, 0, 0, 0, 0);
+      const endDate = new Date(toY, toM - 1, toD, 23, 59, 59, 999);
+
+      const rangeQuery = query(
+        collection(db, 'stockLogs'),
+        where('timestamp', '>=', Timestamp.fromDate(startDate)),
+        where('timestamp', '<=', Timestamp.fromDate(endDate)),
+        orderBy('timestamp', 'desc')
+      );
+
+      const snapshot = await getDocs(rangeQuery);
+      const matchingLogs = snapshot.docs.map((d) => ({
+        id: d.id,
+        ...d.data(),
+      }));
+
+      if (matchingLogs.length === 0) {
+        setDownloadError(
+          `No activity records found between ${dateFrom} and ${dateTo}.`
+        );
+        setIsDownloadingLogs(false);
+        return;
+      }
+
+      const xmlRows = matchingLogs
+        .map((log) => {
+          const { fullWhatUpdated } = formatActivityAction(log);
+          const whoUpdated = log.updatedBy || 'Admin';
+          const whenUpdated = log.timestamp?.toDate
+            ? log.timestamp.toDate().toLocaleString('en-IN', {
+                day: '2-digit',
+                month: 'short',
+                year: 'numeric',
+                hour: '2-digit',
+                minute: '2-digit',
+                hour12: true,
+              })
+            : '';
+
+          return `
+            <Row>
+              <Cell><Data ss:Type="String">${escapeXml(
+                whoUpdated
+              )}</Data></Cell>
+              <Cell><Data ss:Type="String">${escapeXml(
+                fullWhatUpdated
+              )}</Data></Cell>
+              <Cell><Data ss:Type="String">${escapeXml(
+                whenUpdated
+              )}</Data></Cell>
+            </Row>`;
+        })
+        .join('');
+
+      const excelXml = `<?xml version="1.0" encoding="UTF-8"?>
+<?mso-application progid="Excel.Sheet"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+ xmlns:o="urn:schemas-microsoft-com:office:office"
+ xmlns:x="urn:schemas-microsoft-com:office:excel"
+ xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+ <Styles>
+  <Style ss:ID="Header">
+   <Font ss:Bold="1" ss:Color="#FFFFFF"/>
+   <Interior ss:Color="#1E3A5F" ss:Pattern="Solid"/>
+  </Style>
+ </Styles>
+ <Worksheet ss:Name="Recent Activity">
+  <Table>
+   <Column ss:Width="200"/>
+   <Column ss:Width="380"/>
+   <Column ss:Width="160"/>
+   <Row>
+    <Cell ss:StyleID="Header"><Data ss:Type="String">Updated By</Data></Cell>
+    <Cell ss:StyleID="Header"><Data ss:Type="String">Details</Data></Cell>
+    <Cell ss:StyleID="Header"><Data ss:Type="String">Updated On</Data></Cell>
+   </Row>${xmlRows}
+  </Table>
+ </Worksheet>
+</Workbook>`;
+
+      const blob = new Blob([excelXml], {
+        type: 'application/vnd.ms-excel;charset=utf-8;',
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `Hare_Krishna_Mandir_Activity_${dateFrom}_to_${dateTo}.xls`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+
+      setIsDownloadModalOpen(false);
+    } catch (err) {
+      setDownloadError(err.message || 'Failed to download activity logs.');
+    } finally {
+      setIsDownloadingLogs(false);
+    }
+  };
+
+  // Sub-category / Language options for the Export Stock modal
+  const exportSubCategoryOptions = useMemo(() => {
+    if (exportCategory === 'All') return [];
+    if (exportCategory === 'Books') {
+      const fromItems = visibleItems
+        .filter(
+          (i) => i.category === 'Books' && i.language && i.language !== 'N/A'
+        )
+        .map((i) => i.language);
+      return Array.from(
+        new Set([...LANGUAGES.filter((l) => l !== 'N/A'), ...fromItems])
+      );
+    }
+    const configured = (subCategoriesByCategory[exportCategory] || []).map(
+      (sc) => sc.name
+    );
+    const fromItems = visibleItems
+      .filter((i) => i.category === exportCategory && i.subCategory)
+      .map((i) => i.subCategory);
+    return Array.from(new Set([...configured, ...fromItems]));
+  }, [exportCategory, subCategoriesByCategory, visibleItems]);
+
+  // Open Export Stock Modal
+  const openExportStockModal = () => {
+    setExportCategory('All');
+    setExportSubCategory('All');
+    setExportFormat('excel');
+    setExportError('');
+    setIsExportStockModalOpen(true);
+  };
+
+  // Export Stock in Excel (.xls) or PDF (Print-to-PDF) sorted category-wise & descending by date added
+  const handleExportStock = (e) => {
+    e.preventDefault();
+    setExportError('');
+
+    const getEffectiveSubCat = (item) =>
+      item.category === 'Books'
+        ? item.language && item.language !== 'N/A'
+          ? item.language
+          : ''
+        : item.subCategory || '';
+
+    const filtered = visibleItems.filter((item) => {
+      if (exportCategory !== 'All' && item.category !== exportCategory) {
+        return false;
+      }
+      if (exportCategory !== 'All' && exportSubCategory !== 'All') {
+        const effSub = getEffectiveSubCat(item);
+        if (effSub.toLowerCase() !== exportSubCategory.toLowerCase()) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      setExportError('No stock items match the selected filter.');
+      return;
+    }
+
+    const getCreatedMillis = (item) => {
+      if (item.createdAt?.toMillis) return item.createdAt.toMillis();
+      if (item.updatedAt?.toMillis) return item.updatedAt.toMillis();
+      return 0;
+    };
+
+    const sorted = [...filtered].sort((a, b) => {
+      const idxA = categories.indexOf(a.category);
+      const idxB = categories.indexOf(b.category);
+      const orderA = idxA === -1 ? 999 : idxA;
+      const orderB = idxB === -1 ? 999 : idxB;
+      if (orderA !== orderB) return orderA - orderB;
+
+      const catCmp = (a.category || '').localeCompare(b.category || '');
+      if (catCmp !== 0) return catCmp;
+
+      const dateDiff = getCreatedMillis(b) - getCreatedMillis(a);
+      if (dateDiff !== 0) return dateDiff;
+
+      return (a.name || '').localeCompare(b.name || '');
+    });
+
+    const formatAddedDate = (item) => {
+      const ts = item.createdAt || item.updatedAt;
+      if (!ts?.toDate) return '—';
+      return ts.toDate().toLocaleDateString('en-IN', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+      });
+    };
+
+    const todaySlug = getLocalDateInputString();
+    const catSlug =
+      exportCategory === 'All'
+        ? 'All_Categories'
+        : exportCategory.replace(/[^a-zA-Z0-9]+/g, '_');
+
+    if (exportFormat === 'excel') {
+      const xmlRows = sorted
+        .map((item) => {
+          const subCatVal = getEffectiveSubCat(item) || '—';
+          const authorVal =
+            item.category === 'Books' && item.author ? item.author : '—';
+
+          return `
+            <Row>
+              <Cell><Data ss:Type="String">${escapeXml(
+                item.category || ''
+              )}</Data></Cell>
+              <Cell><Data ss:Type="String">${escapeXml(subCatVal)}</Data></Cell>
+              <Cell><Data ss:Type="String">${escapeXml(
+                item.name || ''
+              )}</Data></Cell>
+              <Cell><Data ss:Type="String">${escapeXml(authorVal)}</Data></Cell>
+              <Cell><Data ss:Type="Number">${
+                Number(item.price) || 0
+              }</Data></Cell>
+              <Cell><Data ss:Type="Number">${
+                Number(item.stock) || 0
+              }</Data></Cell>
+              <Cell><Data ss:Type="Number">${
+                Number(item.lowStockThreshold) || 0
+              }</Data></Cell>
+              <Cell><Data ss:Type="String">${escapeXml(
+                formatAddedDate(item)
+              )}</Data></Cell>
+            </Row>`;
+        })
+        .join('');
+
+      const excelXml = `<?xml version="1.0" encoding="UTF-8"?>
+<?mso-application progid="Excel.Sheet"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+ xmlns:o="urn:schemas-microsoft-com:office:office"
+ xmlns:x="urn:schemas-microsoft-com:office:excel"
+ xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+ <Styles>
+  <Style ss:ID="Header">
+   <Font ss:Bold="1" ss:Color="#FFFFFF"/>
+   <Interior ss:Color="#1E3A5F" ss:Pattern="Solid"/>
+  </Style>
+ </Styles>
+ <Worksheet ss:Name="Inventory Stock">
+  <Table>
+   <Column ss:Width="150"/>
+   <Column ss:Width="140"/>
+   <Column ss:Width="240"/>
+   <Column ss:Width="160"/>
+   <Column ss:Width="85"/>
+   <Column ss:Width="75"/>
+   <Column ss:Width="85"/>
+   <Column ss:Width="110"/>
+   <Row>
+    <Cell ss:StyleID="Header"><Data ss:Type="String">Category</Data></Cell>
+    <Cell ss:StyleID="Header"><Data ss:Type="String">Sub-Category</Data></Cell>
+    <Cell ss:StyleID="Header"><Data ss:Type="String">Item Name</Data></Cell>
+    <Cell ss:StyleID="Header"><Data ss:Type="String">Author</Data></Cell>
+    <Cell ss:StyleID="Header"><Data ss:Type="String">Price (INR)</Data></Cell>
+    <Cell ss:StyleID="Header"><Data ss:Type="String">Stock</Data></Cell>
+    <Cell ss:StyleID="Header"><Data ss:Type="String">Low Alert</Data></Cell>
+    <Cell ss:StyleID="Header"><Data ss:Type="String">Date Added</Data></Cell>
+   </Row>${xmlRows}
+  </Table>
+ </Worksheet>
+</Workbook>`;
+
+      const blob = new Blob([excelXml], {
+        type: 'application/vnd.ms-excel;charset=utf-8;',
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `Hare_Krishna_Mandir_Stock_${catSlug}_${todaySlug}.xls`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+
+      setIsExportStockModalOpen(false);
+    } else {
+      const printWindow = window.open('', '_blank', 'width=960,height=720');
+      if (!printWindow) {
+        setExportError('Pop-up blocked. Please allow pop-ups to generate PDF.');
+        return;
+      }
+
+      const subtitle =
+        exportCategory === 'All'
+          ? 'All Categories'
+          : exportSubCategory === 'All'
+          ? `Category: ${exportCategory}`
+          : `Category: ${exportCategory} • Sub-Category: ${exportSubCategory}`;
+
+      const htmlRows = sorted
+        .map((item) => {
+          const subCatVal = getEffectiveSubCat(item) || '—';
+          const authorVal =
+            item.category === 'Books' && item.author ? item.author : '—';
+
+          return `
+            <tr>
+              <td>${escapeHtml(item.category || '')}</td>
+              <td>${escapeHtml(subCatVal)}</td>
+              <td><strong>${escapeHtml(item.name || '')}</strong></td>
+              <td>${escapeHtml(authorVal)}</td>
+              <td class="num">₹${Number(item.price) || 0}</td>
+              <td class="num"><strong>${Number(item.stock) || 0}</strong></td>
+              <td class="num">${Number(item.lowStockThreshold) || 0}</td>
+              <td>${escapeHtml(formatAddedDate(item))}</td>
+            </tr>`;
+        })
+        .join('');
+
+      printWindow.document.write(`<!DOCTYPE html>
+<html>
+<head>
+  <title>Hare Krishna Mandir — Stock Report (${todaySlug})</title>
+  <style>
+    body { font-family: Arial, sans-serif; color: #1c1917; padding: 24px; }
+    .header { border-bottom: 3px solid #E65100; padding-bottom: 12px; margin-bottom: 18px; }
+    .header h1 { margin: 0; color: #1E3A5F; font-size: 20px; }
+    .header p { margin: 4px 0 0; color: #57534e; font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th { background: #1E3A5F; color: #ffffff; text-align: left; padding: 8px 10px; }
+    td { border-bottom: 1px solid #e7e5e4; padding: 7px 10px; }
+    tr:nth-child(even) td { background: #fafaf9; }
+    .num { text-align: right; }
+    @media print { body { padding: 0; } }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1>Hare Krishna Mandir — Inventory Stock Report</h1>
+    <p>${escapeHtml(subtitle)} • Total Items: ${
+        sorted.length
+      } • Generated on ${escapeHtml(new Date().toLocaleString('en-IN'))}</p>
+  </div>
+  <table>
+    <thead>
+      <tr>
+        <th>Category</th>
+        <th>Sub-Category</th>
+        <th>Item Name</th>
+        <th>Author</th>
+        <th class="num">Price (₹)</th>
+        <th class="num">Stock</th>
+        <th class="num">Low Alert</th>
+        <th>Date Added</th>
+      </tr>
+    </thead>
+    <tbody>${htmlRows}</tbody>
+  </table>
+  <script>
+    window.onload = function () {
+      window.focus();
+      window.print();
+    };
+  </script>
+</body>
+</html>`);
+      printWindow.document.close();
+      setIsExportStockModalOpen(false);
+    }
+  };
 
   // Open Main Category Popup (for New or Edit)
   const openCategoryModal = (categoryToEdit = null) => {
@@ -280,7 +1134,6 @@ export default function App() {
     setIsSubCatModalOpen(true);
   };
 
-  // Add another blank sub-category row inside nested popup
   const handleAddSubCatRow = () => {
     setDraftSubCats((prev) => [
       ...prev,
@@ -288,7 +1141,6 @@ export default function App() {
     ]);
   };
 
-  // Remove a sub-category row inside nested popup
   const handleRemoveSubCatRow = (index) => {
     setDraftSubCats((prev) =>
       prev.length === 1
@@ -297,14 +1149,12 @@ export default function App() {
     );
   };
 
-  // Update a field in draft sub-category rows
   const handleDraftSubCatChange = (index, field, value) => {
     setDraftSubCats((prev) =>
       prev.map((row, idx) => (idx === index ? { ...row, [field]: value } : row))
     );
   };
 
-  // Save Sub-Categories from nested popup back to Main Category Popup
   const handleSaveSubCategories = (e) => {
     e.preventDefault();
     const cleaned = draftSubCats
@@ -336,7 +1186,6 @@ export default function App() {
       return;
     }
 
-    // Clean subCategories payload for Firestore (without internal originalName)
     const firestoreSubCats = subCategories.map((sc) => ({
       name: sc.name,
       details: sc.details || '',
@@ -357,7 +1206,6 @@ export default function App() {
           updatedAt: serverTimestamp(),
         });
       } else {
-        // Retire the old default category name so it does not render alongside the renamed one
         const isDefault = DEFAULT_CATEGORIES.some(
           (dc) => dc.toLowerCase() === editingCategoryName.toLowerCase()
         );
@@ -385,7 +1233,6 @@ export default function App() {
         });
       }
 
-      // Build map of renamed or deleted sub-categories to cascade onto stock items
       const subRenameMap = new Map();
       const activeSubNamesLower = new Set(
         subCategories.map((sc) => sc.name.toLowerCase())
@@ -413,7 +1260,6 @@ export default function App() {
         }
       });
 
-      // Update all stock items belonging to this category if category or sub-category changed
       const affectedItems = items.filter(
         (i) =>
           (i.category || '').toLowerCase() === editingCategoryName.toLowerCase()
@@ -511,7 +1357,7 @@ export default function App() {
     setIsCategoryModalOpen(false);
   };
 
-  // Soft-Delete Category + Sub-Categories (keeps all records in Firestore, hides from UI)
+  // Soft-Delete Category + Sub-Categories
   const confirmDeleteCategory = async () => {
     if (!categoryToDelete) return;
     const categoryName = categoryToDelete;
@@ -610,6 +1456,7 @@ export default function App() {
 
   // Open Modal for New or Edit Item
   const openModal = (item = null) => {
+    setItemModalError('');
     const defaultCat = categories.includes('Books')
       ? 'Books'
       : categories[0] || 'Books';
@@ -642,9 +1489,12 @@ export default function App() {
     setIsModalOpen(true);
   };
 
-  // Save New or Edited Item (logs every single field edit in Recent Activity)
+  // Save New or Edited Item (transactional edit prevents concurrent stock race conditions)
   const handleSaveItem = async (e) => {
     e.preventDefault();
+    if (isSavingItem) return;
+    setItemModalError('');
+
     const cleanStock = Math.max(0, Number(formData.stock) || 0);
     const cleanPrice = Math.max(0, Number(formData.price) || 0);
     const cleanThreshold = Math.max(0, Number(formData.lowStockThreshold) || 0);
@@ -665,91 +1515,113 @@ export default function App() {
       updatedAt: serverTimestamp(),
     };
 
-    if (editingItem) {
-      await updateDoc(doc(db, 'items', editingItem.id), payload);
+    setIsSavingItem(true);
+    try {
+      if (editingItem) {
+        const itemRef = doc(db, 'items', editingItem.id);
+        const logRef = doc(collection(db, 'stockLogs'));
 
-      const changes = [];
-      const diff = cleanStock - (Number(editingItem.stock) || 0);
+        await runTransaction(db, async (transaction) => {
+          const freshSnap = await transaction.get(itemRef);
+          if (!freshSnap.exists() || freshSnap.data().isDeleted) {
+            throw new Error('This item was deleted while you were editing it.');
+          }
 
-      if ((editingItem.name || '').trim() !== payload.name) {
-        changes.push(
-          `Name ("${editingItem.name || 'Empty'}" → "${payload.name}")`
-        );
-      }
-      if ((editingItem.author || '').trim() !== payload.author) {
-        changes.push(
-          `Author ("${editingItem.author || 'Empty'}" → "${
-            payload.author || 'Empty'
-          }")`
-        );
-      }
-      if ((editingItem.category || '') !== payload.category) {
-        changes.push(
-          `Category ("${editingItem.category || 'None'}" → "${
-            payload.category
-          }")`
-        );
-      }
-      if ((editingItem.subCategory || '') !== payload.subCategory) {
-        changes.push(
-          `Sub-Category ("${editingItem.subCategory || 'None'}" → "${
-            payload.subCategory || 'None'
-          }")`
-        );
-      }
-      if ((editingItem.language || 'N/A') !== payload.language) {
-        changes.push(
-          `Language ("${editingItem.language || 'N/A'}" → "${
-            payload.language
-          }")`
-        );
-      }
-      if ((Number(editingItem.price) || 0) !== payload.price) {
-        changes.push(
-          `Price (₹${Number(editingItem.price) || 0} → ₹${payload.price})`
-        );
-      }
-      if (diff !== 0) {
-        changes.push(
-          `Stock (${Number(editingItem.stock) || 0} → ${payload.stock})`
-        );
-      }
-      if (
-        (Number(editingItem.lowStockThreshold) || 0) !==
-        payload.lowStockThreshold
-      ) {
-        changes.push(
-          `Low Alert (${Number(editingItem.lowStockThreshold) || 0} → ${
+          const latestData = freshSnap.data();
+          const latestStock = Number(latestData.stock) || 0;
+          const diff = cleanStock - latestStock;
+
+          const changes = [];
+          if ((latestData.name || '').trim() !== payload.name) {
+            changes.push(
+              `Name ("${latestData.name || 'Empty'}" → "${payload.name}")`
+            );
+          }
+          if ((latestData.author || '').trim() !== payload.author) {
+            changes.push(
+              `Author ("${latestData.author || 'Empty'}" → "${
+                payload.author || 'Empty'
+              }")`
+            );
+          }
+          if ((latestData.category || '') !== payload.category) {
+            changes.push(
+              `Category ("${latestData.category || 'None'}" → "${
+                payload.category
+              }")`
+            );
+          }
+          if ((latestData.subCategory || '') !== payload.subCategory) {
+            changes.push(
+              `Sub-Category ("${latestData.subCategory || 'None'}" → "${
+                payload.subCategory || 'None'
+              }")`
+            );
+          }
+          if ((latestData.language || 'N/A') !== payload.language) {
+            changes.push(
+              `Language ("${latestData.language || 'N/A'}" → "${
+                payload.language
+              }")`
+            );
+          }
+          if ((Number(latestData.price) || 0) !== payload.price) {
+            changes.push(
+              `Price (₹${Number(latestData.price) || 0} → ₹${payload.price})`
+            );
+          }
+          if (diff !== 0) {
+            changes.push(`Stock (${latestStock} → ${payload.stock})`);
+          }
+          if (
+            (Number(latestData.lowStockThreshold) || 0) !==
             payload.lowStockThreshold
-          })`
-        );
-      }
+          ) {
+            changes.push(
+              `Low Alert (${Number(latestData.lowStockThreshold) || 0} → ${
+                payload.lowStockThreshold
+              })`
+            );
+          }
 
-      if (changes.length > 0) {
+          transaction.update(itemRef, payload);
+
+          if (changes.length > 0) {
+            transaction.set(logRef, {
+              itemId: editingItem.id,
+              itemName: payload.name,
+              category: payload.category,
+              change: diff,
+              reason: `${singularCategory} edited: ${changes.join(', ')}`,
+              updatedBy: user.email,
+              timestamp: serverTimestamp(),
+            });
+          }
+        });
+      } else {
+        const docRef = await addDoc(collection(db, 'items'), {
+          ...payload,
+          createdAt: serverTimestamp(),
+        });
         await addDoc(collection(db, 'stockLogs'), {
-          itemId: editingItem.id,
+          itemId: docRef.id,
           itemName: payload.name,
           category: payload.category,
-          change: diff,
-          reason: `${singularCategory} edited: ${changes.join(', ')}`,
+          change: cleanStock,
+          reason: `${singularCategory} added`,
           updatedBy: user.email,
           timestamp: serverTimestamp(),
         });
       }
-    } else {
-      const docRef = await addDoc(collection(db, 'items'), payload);
-      await addDoc(collection(db, 'stockLogs'), {
-        itemId: docRef.id,
-        itemName: payload.name,
-        category: payload.category,
-        change: cleanStock,
-        reason: `${singularCategory} added`,
-        updatedBy: user.email,
-        timestamp: serverTimestamp(),
-      });
-    }
 
-    setIsModalOpen(false);
+      setIsModalOpen(false);
+    } catch (err) {
+      setItemModalError(
+        err.message || 'Failed to save item. Please try again.'
+      );
+    } finally {
+      setIsSavingItem(false);
+    }
   };
 
   // Open Update Sales Modal
@@ -759,51 +1631,71 @@ export default function App() {
     setSalesError('');
   };
 
-  // Record Sales & Deduct From Stock
+  // Record Sales & Deduct From Stock Atomically via Firestore Transaction
   const handleSaveSales = async (e) => {
     e.preventDefault();
-    if (!salesItem) return;
+    if (!liveSalesItem || isSavingSales) return;
 
     const soldQty = Math.floor(Number(salesCount));
-    const currentStock = Number(salesItem.stock) || 0;
-
     if (!soldQty || soldQty <= 0) {
       setSalesError('Please enter a valid number of sales (at least 1).');
       return;
     }
 
-    if (soldQty > currentStock) {
-      setSalesError(
-        `Cannot deduct ${soldQty} — only ${currentStock} currently in stock.`
-      );
-      return;
-    }
-
-    const updatedStock = currentStock - soldQty;
-    const singularCategory =
-      salesItem.category === 'Books' ? 'Book' : salesItem.category || 'Item';
-
-    await updateDoc(doc(db, 'items', salesItem.id), {
-      stock: updatedStock,
-      updatedAt: serverTimestamp(),
-    });
-
-    await addDoc(collection(db, 'stockLogs'), {
-      itemId: salesItem.id,
-      itemName: salesItem.name,
-      category: salesItem.category || 'Other',
-      change: -soldQty,
-      reason: `${singularCategory} sales updated`,
-      updatedBy: user.email,
-      timestamp: serverTimestamp(),
-    });
-
-    setSalesItem(null);
-    setSalesCount('');
     setSalesError('');
+    setIsSavingSales(true);
+    try {
+      const itemRef = doc(db, 'items', liveSalesItem.id);
+      const logRef = doc(collection(db, 'stockLogs'));
+      const singularCategory =
+        liveSalesItem.category === 'Books'
+          ? 'Book'
+          : liveSalesItem.category || 'Item';
+
+      await runTransaction(db, async (transaction) => {
+        const freshSnap = await transaction.get(itemRef);
+        if (!freshSnap.exists() || freshSnap.data().isDeleted) {
+          throw new Error('This item no longer exists in inventory.');
+        }
+
+        const latestData = freshSnap.data();
+        const latestStock = Number(latestData.stock) || 0;
+
+        if (soldQty > latestStock) {
+          throw new Error(
+            `Cannot deduct ${soldQty} — another user just updated stock, and only ${latestStock} remain.`
+          );
+        }
+
+        const updatedStock = latestStock - soldQty;
+
+        transaction.update(itemRef, {
+          stock: updatedStock,
+          updatedAt: serverTimestamp(),
+        });
+
+        transaction.set(logRef, {
+          itemId: liveSalesItem.id,
+          itemName: latestData.name || liveSalesItem.name,
+          category: latestData.category || liveSalesItem.category || 'Other',
+          change: -soldQty,
+          reason: `${singularCategory} sales updated`,
+          updatedBy: user.email,
+          timestamp: serverTimestamp(),
+        });
+      });
+
+      setSalesItem(null);
+      setSalesCount('');
+      setSalesError('');
+    } catch (err) {
+      setSalesError(err.message || 'Failed to update sales. Please try again.');
+    } finally {
+      setIsSavingSales(false);
+    }
   };
 
-  // Soft-Delete Stock Item (keeps record in Firestore, hides from UI)
+  // Soft-Delete Stock Item
   const confirmDeleteItem = async () => {
     if (!itemToDelete) return;
     const item = itemToDelete;
@@ -829,42 +1721,7 @@ export default function App() {
     });
   };
 
-  // Export CSV Backup (exports active visible items)
-  const handleExportCSV = () => {
-    const headers = [
-      'Name',
-      'Author',
-      'Category',
-      'Sub-Category',
-      'Language',
-      'Price (INR)',
-      'Stock',
-      'Low Stock Limit',
-    ];
-    const rows = visibleItems.map((i) => [
-      `"${(i.name || '').replace(/"/g, '""')}"`,
-      `"${(i.author || '').replace(/"/g, '""')}"`,
-      `"${i.category || ''}"`,
-      `"${i.subCategory || ''}"`,
-      `"${i.language || 'N/A'}"`,
-      i.price ?? 0,
-      i.stock ?? 0,
-      i.lowStockThreshold ?? 5,
-    ]);
-
-    const csvContent =
-      'data:text/csv;charset=utf-8,' +
-      [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
-
-    const link = document.createElement('a');
-    link.href = encodeURI(csvContent);
-    link.download = `Hare_Krishna_Mandir_Inventory_${new Date()
-      .toISOString()
-      .slice(0, 10)}.csv`;
-    link.click();
-  };
-
-  if (authLoading) {
+  if (authLoading || (user && profileLoading)) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-cream text-peacock font-medium">
         Hare Krishna... Loading Mandir Seva Portal
@@ -872,68 +1729,429 @@ export default function App() {
     );
   }
 
-  // LOGIN SCREEN
+  // SCREEN 1: SIGN IN / SIGN UP / FORGOT PASSWORD
   if (!user) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-sandalwood px-4">
-        <div className="w-full max-w-md bg-cream border-2 border-gold/50 rounded-2xl shadow-xl overflow-hidden">
+      <div className="min-h-screen flex items-center justify-center bg-sandalwood px-4 py-8">
+        <div className="w-full max-w-md bg-cream border-2 border-gold/50 rounded-2xl shadow-xl overflow-hidden text-left">
           <div className="bg-peacock text-white px-6 py-7 text-center border-b-4 border-saffron">
             <div className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-saffron/20 border border-gold text-gold mb-3">
-              <Sparkles className="w-6 h-6" />
+              {authMode === 'forgot' ? (
+                <KeyRound className="w-6 h-6" />
+              ) : (
+                <Sparkles className="w-6 h-6" />
+              )}
             </div>
             <p className="text-xs uppercase tracking-widest text-gold font-semibold">
               Hare Krishna • Book & Item Seva
             </p>
             <h1 className="text-2xl font-bold mt-1 text-white">
-              Hare Krishna Mandir
+              {authMode === 'forgot' ? 'Reset Password' : 'Hare Krishna Mandir'}
             </h1>
             <p className="text-sm text-stone-300 mt-1">
-              Admin Inventory Portal
+              {authMode === 'forgot'
+                ? 'Enter your email to receive a password reset link'
+                : 'Inventory Portal'}
             </p>
           </div>
 
-          <form onSubmit={handleLogin} className="p-6 space-y-4">
-            {loginError && (
+          {/* Sign In / Sign Up Switcher (hidden on Forgot Password view) */}
+          {authMode !== 'forgot' && (
+            <div className="grid grid-cols-2 border-b border-stone-200 bg-sandalwood/50">
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode('login');
+                  setFullName('');
+                  setEmail('');
+                  setPassword('');
+                  setAuthError('');
+                  setFieldErrors({});
+                  setResetSuccessMessage('');
+                }}
+                className={`py-3 text-sm font-bold transition cursor-pointer ${
+                  authMode === 'login'
+                    ? 'bg-cream text-peacock border-b-2 border-saffron'
+                    : 'text-stone-500 hover:text-peacock'
+                }`}
+              >
+                Sign In
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode('signup');
+                  setFullName('');
+                  setEmail('');
+                  setPassword('');
+                  setAuthError('');
+                  setFieldErrors({});
+                  setResetSuccessMessage('');
+                }}
+                className={`py-3 text-sm font-bold transition cursor-pointer ${
+                  authMode === 'signup'
+                    ? 'bg-cream text-peacock border-b-2 border-saffron'
+                    : 'text-stone-500 hover:text-peacock'
+                }`}
+              >
+                Sign Up
+              </button>
+            </div>
+          )}
+
+          <form
+            key={authMode}
+            onSubmit={handleAuthSubmit}
+            autoComplete="off"
+            noValidate
+            className="p-6 space-y-4"
+          >
+            {authError && (
               <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm">
-                {loginError}
+                {authError}
+              </div>
+            )}
+
+            {resetSuccessMessage && (
+              <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-300 text-emerald-800 text-sm leading-relaxed">
+                {resetSuccessMessage}
+              </div>
+            )}
+
+            {authMode === 'signup' && (
+              <div>
+                <label className="block text-sm font-semibold text-peacock mb-1">
+                  Full Name *
+                </label>
+                <input
+                  type="text"
+                  name="hkm_full_name"
+                  autoComplete="off"
+                  value={fullName}
+                  onChange={(e) => {
+                    setFullName(e.target.value);
+                    if (fieldErrors.fullName) {
+                      setFieldErrors((prev) => ({ ...prev, fullName: false }));
+                    }
+                  }}
+                  className={`w-full px-3.5 py-2.5 rounded-lg border bg-white focus:outline-none focus:border-saffron ${
+                    fieldErrors.fullName ? 'border-red-400' : 'border-stone-300'
+                  }`}
+                  placeholder="Enter your full name"
+                />
               </div>
             )}
 
             <div>
               <label className="block text-sm font-semibold text-peacock mb-1">
-                Admin Email
+                Email Address *
               </label>
               <input
                 type="email"
-                required
+                name={`hkm_email_${authMode}`}
+                autoComplete="off"
+                readOnly
+                onFocus={(e) => e.target.removeAttribute('readonly')}
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-lg border border-stone-300 bg-white focus:outline-none focus:border-saffron"
-                placeholder="admin@harekrishnamandir.com"
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  if (fieldErrors.email) {
+                    setFieldErrors((prev) => ({ ...prev, email: false }));
+                  }
+                }}
+                className={`w-full px-3.5 py-2.5 rounded-lg border bg-white focus:outline-none focus:border-saffron ${
+                  fieldErrors.email ? 'border-red-400' : 'border-stone-300'
+                }`}
+                placeholder="you@example.com"
               />
             </div>
 
-            <div>
-              <label className="block text-sm font-semibold text-peacock mb-1">
-                Password
-              </label>
-              <input
-                type="password"
-                required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-lg border border-stone-300 bg-white focus:outline-none focus:border-saffron"
-                placeholder="Enter password"
-              />
-            </div>
+            {authMode !== 'forgot' && (
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-sm font-semibold text-peacock">
+                    Password *
+                  </label>
+                  {authMode === 'login' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthMode('forgot');
+                        setPassword('');
+                        setAuthError('');
+                        setFieldErrors({});
+                        setResetSuccessMessage('');
+                      }}
+                      className="text-xs font-semibold text-saffron hover:text-saffronDark transition cursor-pointer"
+                    >
+                      Forgot Password?
+                    </button>
+                  )}
+                </div>
+
+                <input
+                  type="password"
+                  name={`hkm_pass_${authMode}`}
+                  autoComplete="new-password"
+                  readOnly
+                  onFocus={(e) => e.target.removeAttribute('readonly')}
+                  value={password}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (fieldErrors.password) {
+                      setFieldErrors((prev) => ({ ...prev, password: false }));
+                    }
+                  }}
+                  className={`w-full px-3.5 py-2.5 rounded-lg border bg-white focus:outline-none focus:border-saffron ${
+                    fieldErrors.password ? 'border-red-400' : 'border-stone-300'
+                  }`}
+                  placeholder={
+                    authMode === 'signup'
+                      ? 'Create strong password'
+                      : 'Enter password'
+                  }
+                />
+
+                {authMode === 'signup' && (
+                  <div className="mt-2 grid grid-cols-2 gap-1 text-[11px]">
+                    <span
+                      className={
+                        passwordChecks.minLength
+                          ? 'text-emerald-700 font-semibold'
+                          : 'text-stone-500'
+                      }
+                    >
+                      {passwordChecks.minLength ? '✓' : '•'} Min. 6 characters
+                    </span>
+                    <span
+                      className={
+                        passwordChecks.uppercase
+                          ? 'text-emerald-700 font-semibold'
+                          : 'text-stone-500'
+                      }
+                    >
+                      {passwordChecks.uppercase ? '✓' : '•'} 1 uppercase letter
+                    </span>
+                    <span
+                      className={
+                        passwordChecks.lowercase
+                          ? 'text-emerald-700 font-semibold'
+                          : 'text-stone-500'
+                      }
+                    >
+                      {passwordChecks.lowercase ? '✓' : '•'} 1 lowercase letter
+                    </span>
+                    <span
+                      className={
+                        passwordChecks.number
+                          ? 'text-emerald-700 font-semibold'
+                          : 'text-stone-500'
+                      }
+                    >
+                      {passwordChecks.number ? '✓' : '•'} 1 number
+                    </span>
+                    <span
+                      className={
+                        passwordChecks.special
+                          ? 'text-emerald-700 font-semibold'
+                          : 'text-stone-500'
+                      }
+                    >
+                      {passwordChecks.special ? '✓' : '•'} 1 special character
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
 
             <button
               type="submit"
-              className="w-full py-3 rounded-lg bg-saffron hover:bg-saffronDark text-white font-semibold shadow transition cursor-pointer"
+              disabled={authSubmitting}
+              className="w-full py-3 rounded-lg bg-saffron hover:bg-saffronDark disabled:opacity-60 text-white font-semibold shadow transition cursor-pointer"
             >
-              Sign In to Inventory
+              {authSubmitting
+                ? 'Please wait...'
+                : authMode === 'forgot'
+                ? 'Send Password Reset Link'
+                : authMode === 'login'
+                ? 'Sign In to Inventory'
+                : 'Create Account'}
             </button>
+
+            {authMode === 'forgot' && (
+              <div className="pt-2 border-t border-stone-200 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('login');
+                    setPassword('');
+                    setAuthError('');
+                    setFieldErrors({});
+                    setResetSuccessMessage('');
+                  }}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-peacock hover:text-saffron transition cursor-pointer"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  Back to Sign In
+                </button>
+              </div>
+            )}
           </form>
+        </div>
+      </div>
+    );
+  }
+
+  // SCREEN 2: EMAIL VERIFICATION REQUIRED
+  if (!isPrimaryAdmin && !emailVerified) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-sandalwood px-4 py-8">
+        <div className="w-full max-w-md bg-cream border-2 border-gold/60 rounded-2xl shadow-xl overflow-hidden text-center">
+          <div className="bg-peacock text-white px-6 py-6 border-b-4 border-saffron">
+            <div className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-saffron/20 border border-gold text-gold mb-2">
+              <MailCheck className="w-6 h-6" />
+            </div>
+            <h1 className="text-xl font-bold text-white">
+              Verify Your Email Address
+            </h1>
+            <p className="text-xs text-stone-300 mt-1">
+              Hare Krishna Mandir • Account Verification
+            </p>
+          </div>
+
+          <div className="p-6 space-y-4">
+            <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-sm leading-relaxed">
+              {verificationMessage || (
+                <>
+                  Your email address{' '}
+                  <span className="font-bold">{user.email}</span> is not
+                  verified yet. Please click the verification link sent to your
+                  inbox to continue.
+                </>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={handleCheckVerification}
+              disabled={checkingVerification}
+              className="w-full py-2.5 px-4 rounded-lg bg-saffron hover:bg-saffronDark disabled:opacity-60 text-white text-sm font-semibold shadow inline-flex items-center justify-center gap-2 transition cursor-pointer"
+            >
+              <RefreshCw
+                className={`w-4 h-4 ${
+                  checkingVerification ? 'animate-spin' : ''
+                }`}
+              />
+              <span>
+                {checkingVerification
+                  ? 'Checking...'
+                  : "I've Verified My Email"}
+              </span>
+            </button>
+
+            <div className="flex items-center justify-between pt-2 border-t border-stone-200 text-xs">
+              <button
+                type="button"
+                onClick={handleResendVerification}
+                className="font-semibold text-peacock hover:text-saffron transition cursor-pointer"
+              >
+                Resend Verification Email
+              </button>
+
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="inline-flex items-center gap-1 font-semibold text-stone-500 hover:text-red-600 transition cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Sign Out
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // SCREEN 3: NO PERMISSION / REQUEST ACCESS FROM ADMIN
+  if (!isApprovedUser) {
+    const status = userProfile?.status || 'unrequested';
+
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-sandalwood px-4 py-8">
+        <div className="w-full max-w-md bg-cream border-2 border-gold/60 rounded-2xl shadow-xl overflow-hidden text-center">
+          <div className="bg-peacock text-white px-6 py-6 border-b-4 border-saffron">
+            <div className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-saffron/20 border border-gold text-gold mb-2">
+              {status === 'pending' ? (
+                <Clock className="w-6 h-6" />
+              ) : (
+                <ShieldAlert className="w-6 h-6" />
+              )}
+            </div>
+            <h1 className="text-xl font-bold text-white">
+              Hare Krishna Mandir
+            </h1>
+            <p className="text-xs text-stone-300 mt-1">
+              Signed in as {user.email}
+            </p>
+          </div>
+
+          <div className="p-6 space-y-4">
+            {status === 'pending' ? (
+              <div className="p-4 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-sm leading-relaxed">
+                <p className="font-bold">Access Request Sent</p>
+                <p className="mt-1">
+                  Your request has been sent to the Admin. This page will unlock
+                  automatically as soon as your access is approved.
+                </p>
+              </div>
+            ) : status === 'rejected' ? (
+              <>
+                <div className="p-4 rounded-xl bg-red-50 border border-red-200 text-red-800 text-sm leading-relaxed">
+                  <p className="font-bold">Access Request Declined</p>
+                  <p className="mt-1">
+                    You currently don't have permission to access this website.
+                    You may send a new access request to the Admin below.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleRequestAccess}
+                  className="w-full py-2.5 px-4 rounded-lg bg-saffron hover:bg-saffronDark text-white text-sm font-semibold shadow inline-flex items-center justify-center gap-2 transition cursor-pointer"
+                >
+                  <UserCheck className="w-4 h-4" />
+                  <span>Request Access Again</span>
+                </button>
+              </>
+            ) : (
+              <>
+                <div className="p-4 rounded-xl bg-white border border-gold/50 text-stone-700 text-sm leading-relaxed">
+                  You currently don't have permission to access this website.
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleRequestAccess}
+                  className="w-full py-2.5 px-4 rounded-lg bg-saffron hover:bg-saffronDark text-white text-sm font-semibold shadow inline-flex items-center justify-center gap-2 transition cursor-pointer"
+                >
+                  <UserCheck className="w-4 h-4" />
+                  <span>Request Access from Admin</span>
+                </button>
+              </>
+            )}
+
+            <div className="pt-2 border-t border-stone-200 flex justify-center">
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-stone-500 hover:text-red-600 transition cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Sign Out
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     );
@@ -942,56 +2160,129 @@ export default function App() {
   const availableSubCategories =
     subCategoriesByCategory[formData.category] || [];
 
-  // ADMIN DASHBOARD
+  // SCREEN 4: APPROVED DASHBOARD (ADMIN vs NORMAL USER)
   return (
     <div className="min-h-screen bg-cream pb-16 text-left">
-      {/* Top Devotional Header */}
-      <header className="bg-peacock text-white border-b-4 border-saffron sticky top-0 z-20 shadow-md">
-        <div className="max-w-6xl mx-auto px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-full bg-saffron flex items-center justify-center text-white font-bold shadow">
+      {/* Top Devotional Header (Non-sticky, Centered Greeting) */}
+      <header className="bg-peacock text-white border-b-4 border-saffron shadow-md">
+        <div className="max-w-6xl mx-auto px-4 py-3.5 grid grid-cols-2 md:grid-cols-3 items-center gap-3">
+          {/* Left: Mandir Branding */}
+          <div className="flex items-center gap-3 justify-self-start">
+            <div className="w-10 h-10 rounded-full bg-saffron flex items-center justify-center text-white font-bold shadow shrink-0">
               <BookOpen className="w-5 h-5" />
             </div>
-            <div>
-              <p className="text-[11px] uppercase tracking-widest text-gold font-semibold">
+            <div className="flex flex-col justify-center">
+              <p className="m-0 text-[11px] uppercase tracking-widest text-gold font-semibold leading-none">
                 Hare Krishna • Inventory Seva
               </p>
-              <h1 className="text-lg sm:text-xl font-bold leading-tight text-white">
+              <h1 className="m-0 mt-1.5 text-lg sm:text-xl font-bold leading-none text-white">
                 Hare Krishna Mandir
               </h1>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            <button
-              onClick={handleExportCSV}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-sm font-medium transition cursor-pointer"
-              title="Download Excel/CSV Backup"
-            >
-              <Download className="w-4 h-4 text-gold" />
-              <span className="hidden sm:inline">Backup CSV</span>
-            </button>
+          {/* Center: Clean Devotional Greeting */}
+          <div className="col-span-2 md:col-span-1 order-3 md:order-2 text-center border-t border-white/10 md:border-none pt-2 md:pt-0">
+            <p className="m-0 text-sm sm:text-base font-medium text-stone-100 tracking-wide">
+              Hare Krishna,{' '}
+              <span className="font-bold text-gold">
+                {isAdmin
+                  ? 'Admin'
+                  : userProfile?.name ||
+                    user?.displayName ||
+                    user?.email?.split('@')[0] ||
+                    'Devotee'}
+              </span>
+            </p>
+          </div>
 
-            <button
-              onClick={() => openModal()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-saffron hover:bg-saffronDark text-white text-sm font-semibold shadow transition cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Add Item</span>
-            </button>
+          {/* Right: Admin Actions & Sign Out */}
+          <div className="flex items-center gap-2 justify-self-end order-2 md:order-3">
+            {isAdmin && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setIsUsersModalOpen(true)}
+                  className={`relative inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium transition cursor-pointer ${
+                    pendingUsers.length > 0
+                      ? 'bg-amber-500/20 border border-gold text-gold hover:bg-amber-500/30'
+                      : 'bg-white/10 hover:bg-white/20 text-white'
+                  }`}
+                  title="Manage User Access Requests"
+                >
+                  <Users className="w-4 h-4 text-gold" />
+                  <span className="hidden lg:inline">Users</span>
+                  {pendingUsers.length > 0 && (
+                    <span className="inline-flex items-center justify-center px-1.5 py-0.5 text-[11px] font-bold rounded-full bg-saffron text-white">
+                      {pendingUsers.length}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  onClick={openExportStockModal}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-sm font-medium transition cursor-pointer"
+                  title="Export Stock as Excel or PDF"
+                >
+                  <Download className="w-4 h-4 text-gold" />
+                  <span className="hidden lg:inline">Export Stock</span>
+                </button>
+
+                <button
+                  onClick={() => openModal()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-saffron hover:bg-saffronDark text-white text-sm font-semibold shadow transition cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span className="hidden sm:inline">Add Item</span>
+                </button>
+              </>
+            )}
 
             <button
               onClick={handleLogout}
-              className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg text-stone-300 hover:text-white hover:bg-white/10 text-sm transition cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/10 hover:bg-red-500/20 border border-white/15 hover:border-red-400/40 text-stone-200 hover:text-white text-xs sm:text-sm font-medium transition cursor-pointer"
               title="Sign Out"
             >
-              <LogOut className="w-4 h-4" />
+              <LogOut className="w-4 h-4 text-gold" />
+              <span className={isAdmin ? 'hidden lg:inline' : 'inline'}>
+                Sign Out
+              </span>
             </button>
           </div>
         </div>
       </header>
 
       <main className="max-w-6xl mx-auto px-4 pt-6 space-y-6">
+        {/* Admin Alert Banner for Pending User Access Requests */}
+        {isAdmin && pendingUsers.length > 0 && (
+          <div className="bg-amber-50 border-2 border-amber-400 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-full bg-amber-100 border border-amber-400 flex items-center justify-center text-amber-800 shrink-0">
+                <Bell className="w-4 h-4" />
+              </div>
+              <div>
+                <p className="text-sm font-bold text-amber-950">
+                  {pendingUsers.length} Pending Access{' '}
+                  {pendingUsers.length === 1 ? 'Request' : 'Requests'}
+                </p>
+                <p className="text-xs text-amber-800">
+                  {pendingUsers.map((u) => u.name || u.email).join(', ')}{' '}
+                  {pendingUsers.length === 1 ? 'is' : 'are'} waiting for
+                  approval to view the inventory.
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setIsUsersModalOpen(true)}
+              className="px-3.5 py-1.5 rounded-lg bg-saffron hover:bg-saffronDark text-white text-xs font-semibold shadow transition cursor-pointer"
+            >
+              Review & Approve
+            </button>
+          </div>
+        )}
+
         {/* Dynamic Category Summary Cards + Alerts + Add Category */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4">
           {stats.categoryStats.map((catStat) => {
@@ -1045,33 +2336,35 @@ export default function App() {
                       : 'items'}
                   </p>
 
-                  <div className="flex items-center gap-2.5">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        openCategoryModal(catStat.name);
-                      }}
-                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-peacock/80 hover:text-saffron transition cursor-pointer"
-                      title={`Edit ${catStat.name}`}
-                    >
-                      <Edit3 className="w-3 h-3" />
-                      <span>Edit</span>
-                    </button>
+                  {isAdmin && (
+                    <div className="flex items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openCategoryModal(catStat.name);
+                        }}
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-peacock/80 hover:text-saffron transition cursor-pointer"
+                        title={`Edit ${catStat.name}`}
+                      >
+                        <Edit3 className="w-3 h-3" />
+                        <span>Edit</span>
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setCategoryToDelete(catStat.name);
-                      }}
-                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-red-600/80 hover:text-red-700 transition cursor-pointer"
-                      title={`Delete ${catStat.name}`}
-                    >
-                      <Trash2 className="w-3 h-3" />
-                      <span>Delete</span>
-                    </button>
-                  </div>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setCategoryToDelete(catStat.name);
+                        }}
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-red-600/80 hover:text-red-700 transition cursor-pointer"
+                        title={`Delete ${catStat.name}`}
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>Delete</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
             );
@@ -1103,23 +2396,25 @@ export default function App() {
             </p>
           </button>
 
-          {/* Add Category Card */}
-          <button
-            type="button"
-            onClick={() => openCategoryModal()}
-            className="text-left bg-sandalwood/70 border border-dashed border-gold hover:border-saffron rounded-xl p-4 transition cursor-pointer flex flex-col justify-between"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-lg font-bold text-peacock">+ Add Category</p>
-              <FolderPlus className="w-4 h-4 text-saffron shrink-0" />
-            </div>
-            <p className="text-xs text-stone-500 mt-2">
-              {categories.length} active categories
-            </p>
-          </button>
+          {/* Add Category Card (Admin Only) */}
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => openCategoryModal()}
+              className="text-left bg-sandalwood/70 border border-dashed border-gold hover:border-saffron rounded-xl p-4 transition cursor-pointer flex flex-col justify-between"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-lg font-bold text-peacock">+ Add Category</p>
+                <FolderPlus className="w-4 h-4 text-saffron shrink-0" />
+              </div>
+              <p className="text-xs text-stone-500 mt-2">
+                {categories.length} active categories
+              </p>
+            </button>
+          )}
         </div>
 
-        {/* Navigation Tabs: Inventory vs Stock History */}
+        {/* Navigation Tabs: Inventory vs Recent Activity (Admin Only) */}
         <div className="flex items-center gap-2 border-b border-stone-200">
           <button
             onClick={() => setActiveTab('inventory')}
@@ -1129,19 +2424,22 @@ export default function App() {
                 : 'border-transparent text-stone-500 hover:text-peacock'
             }`}
           >
-            Inventory ({visibleItems.length}/300)
+            Inventory
           </button>
-          <button
-            onClick={() => setActiveTab('logs')}
-            className={`inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-semibold border-b-2 transition cursor-pointer ${
-              activeTab === 'logs'
-                ? 'border-saffron text-saffron'
-                : 'border-transparent text-stone-500 hover:text-peacock'
-            }`}
-          >
-            <History className="w-4 h-4" />
-            Recent Activity ({logs.length})
-          </button>
+
+          {isAdmin && (
+            <button
+              onClick={() => setActiveTab('logs')}
+              className={`inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-semibold border-b-2 transition cursor-pointer ${
+                activeTab === 'logs'
+                  ? 'border-saffron text-saffron'
+                  : 'border-transparent text-stone-500 hover:text-peacock'
+              }`}
+            >
+              <History className="w-4 h-4" />
+              Recent Activity ({logs.length})
+            </button>
+          )}
         </div>
 
         {/* TAB 1: INVENTORY LIST */}
@@ -1187,7 +2485,9 @@ export default function App() {
                 </h3>
                 <p className="text-sm text-stone-500 mt-1 max-w-md mx-auto">
                   {visibleItems.length === 0
-                    ? 'Click "Add Item" at the top right to add Bhagavad-gita, Tulsi Malas, or other temple stock.'
+                    ? isAdmin
+                      ? 'Click "Add Item" at the top right to add Bhagavad-gita, Tulsi Malas, or other temple stock.'
+                      : 'No stock items have been added by the Admin yet.'
                     : 'Try clearing your search or category filter.'}
                 </p>
               </div>
@@ -1251,21 +2551,25 @@ export default function App() {
                               <TrendingDown className="w-3.5 h-3.5" /> Update
                             </button>
 
-                            <button
-                              type="button"
-                              onClick={() => openModal(item)}
-                              className="inline-flex items-center gap-1 text-xs font-semibold text-peacock hover:text-saffron transition cursor-pointer"
-                            >
-                              <Edit3 className="w-3.5 h-3.5" /> Edit
-                            </button>
+                            {isAdmin && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => openModal(item)}
+                                  className="inline-flex items-center gap-1 text-xs font-semibold text-peacock hover:text-saffron transition cursor-pointer"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" /> Edit
+                                </button>
 
-                            <button
-                              type="button"
-                              onClick={() => setItemToDelete(item)}
-                              className="inline-flex items-center gap-1 text-xs font-semibold text-red-600/80 hover:text-red-700 transition cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" /> Delete
-                            </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setItemToDelete(item)}
+                                  className="inline-flex items-center gap-1 text-xs font-semibold text-red-600/80 hover:text-red-700 transition cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" /> Delete
+                                </button>
+                              </>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -1291,10 +2595,9 @@ export default function App() {
           </div>
         )}
 
-        {/* TAB 2: ACTIVITY LOGS */}
-        {activeTab === 'logs' && (
+        {/* TAB 2: ACTIVITY LOGS (ADMIN ONLY) */}
+        {isAdmin && activeTab === 'logs' && (
           <div className="space-y-3 text-left">
-            {/* Activity Sub-Header Bar */}
             <div className="flex items-center justify-between gap-3">
               <p className="text-xs sm:text-sm font-medium text-stone-600">
                 Showing last {logs.length} activities
@@ -1302,9 +2605,9 @@ export default function App() {
 
               <button
                 type="button"
-                onClick={() => {}}
+                onClick={openDownloadModal}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sandalwood hover:bg-gold/30 border border-gold/50 text-peacock text-xs font-semibold transition cursor-pointer"
-                title="Download all activity logs (coming soon)"
+                title="Download activity logs as Excel"
               >
                 <Download className="w-3.5 h-3.5 text-saffron" />
                 <span>Download All</span>
@@ -1319,20 +2622,7 @@ export default function App() {
               ) : (
                 <div className="divide-y divide-stone-100">
                   {logs.map((log) => {
-                    const matchedItem = items.find((i) => i.id === log.itemId);
-                    const rawCategory =
-                      log.category || matchedItem?.category || 'Book';
-                    const catLabel =
-                      rawCategory === 'Books' ? 'Book' : rawCategory;
-
-                    let actionText = log.reason;
-                    if (log.reason === 'Initial Stock Added') {
-                      actionText = `${catLabel} added`;
-                    } else if (log.reason === 'Admin Edit') {
-                      actionText = `${catLabel} quantity edited`;
-                    } else if (log.reason === 'Item Deleted') {
-                      actionText = `${catLabel} deleted`;
-                    }
+                    const { actionText } = formatActivityAction(log);
 
                     return (
                       <div
@@ -1344,7 +2634,7 @@ export default function App() {
                             {log.itemName}
                           </p>
                           <p className="text-xs text-stone-500 mt-0.5">
-                            {actionText} by Admin ({log.updatedBy})
+                            {actionText} by {log.updatedBy}
                           </p>
                         </div>
                         <div className="text-right shrink-0">
@@ -1380,8 +2670,332 @@ export default function App() {
         )}
       </main>
 
-      {/* UPDATE SALES MODAL */}
-      {salesItem && (
+      {/* MANAGE USERS & ACCESS REQUESTS MODAL (ADMIN ONLY) */}
+      {isAdmin &&
+        isUsersModalOpen &&
+        (() => {
+          const visibleRequestUsers = allUsers.filter(
+            (u) =>
+              !ADMIN_EMAILS.includes((u.email || '').trim().toLowerCase()) &&
+              u.status &&
+              u.status !== 'unrequested'
+          );
+
+          return (
+            <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+              <div className="bg-cream border-2 border-gold rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden text-left">
+                <div className="bg-peacock text-white px-5 py-3.5 flex items-center justify-between">
+                  <h2 className="font-bold text-base text-white">
+                    User Access Requests
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => setIsUsersModalOpen(false)}
+                    className="text-stone-300 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                <div className="p-5 max-h-[75vh] overflow-y-auto space-y-3">
+                  {visibleRequestUsers.length === 0 ? (
+                    <p className="text-sm text-stone-500 text-center py-6">
+                      No access requests from users yet.
+                    </p>
+                  ) : (
+                    visibleRequestUsers.map((u) => (
+                      <div
+                        key={u.id}
+                        className="p-4 rounded-xl bg-white border border-gold/40 flex flex-wrap items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-bold text-stone-900 text-sm truncate">
+                            {u.name || 'Volunteer'}
+                          </p>
+                          <p className="text-xs text-stone-500 truncate">
+                            {u.email}
+                          </p>
+                          <div className="mt-2 flex items-center gap-1.5 text-xs">
+                            <span className="text-stone-500 font-medium">
+                              Status:
+                            </span>
+                            {u.status === 'pending' && (
+                              <span className="inline-block font-semibold px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800">
+                                Pending Approval
+                              </span>
+                            )}
+                            {u.status === 'approved' && (
+                              <span className="inline-block font-semibold px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
+                                Access Granted
+                              </span>
+                            )}
+                            {u.status === 'rejected' && (
+                              <span className="inline-block font-semibold px-2.5 py-0.5 rounded-full bg-red-100 text-red-700">
+                                Access Declined
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {u.status !== 'approved' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleUpdateUserStatus(u, 'approved')
+                              }
+                              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-xs transition cursor-pointer"
+                            >
+                              <UserCheck className="w-3.5 h-3.5" />
+                              <span>Grant Access</span>
+                            </button>
+                          )}
+                          {u.status === 'pending' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleUpdateUserStatus(u, 'rejected')
+                              }
+                              className="px-3 py-1.5 rounded-lg border border-red-300 text-red-700 hover:bg-red-50 text-xs font-semibold transition cursor-pointer"
+                            >
+                              Decline
+                            </button>
+                          )}
+                          {u.status === 'approved' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleUpdateUserStatus(u, 'rejected')
+                              }
+                              className="px-3 py-1.5 rounded-lg border border-stone-300 text-stone-600 hover:bg-stone-100 text-xs font-semibold transition cursor-pointer"
+                            >
+                              Revoke Access
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
+      {/* EXPORT STOCK MODAL (EXCEL / PDF - ADMIN ONLY) */}
+      {isAdmin && isExportStockModalOpen && (
+        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+          <div className="bg-cream border-2 border-gold rounded-2xl w-full max-w-md shadow-2xl overflow-hidden text-left">
+            <div className="bg-peacock text-white px-5 py-3.5 flex items-center justify-between">
+              <h2 className="font-bold text-base text-white">
+                Export Inventory Stock
+              </h2>
+              <button
+                type="button"
+                onClick={() => setIsExportStockModalOpen(false)}
+                className="text-stone-300 hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleExportStock} className="p-5 space-y-4">
+              {exportError && (
+                <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs">
+                  {exportError}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-bold text-peacock uppercase mb-1">
+                  Category
+                </label>
+                <select
+                  value={exportCategory}
+                  onChange={(e) => {
+                    setExportCategory(e.target.value);
+                    setExportSubCategory('All');
+                    setExportError('');
+                  }}
+                  className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-sm focus:outline-none focus:border-saffron"
+                >
+                  <option value="All">All Categories</option>
+                  {categories.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {exportCategory !== 'All' && (
+                <div>
+                  <label className="block text-xs font-bold text-peacock uppercase mb-1">
+                    {exportCategory === 'Books'
+                      ? 'Sub-Category (Language)'
+                      : 'Sub-Category'}
+                  </label>
+                  <select
+                    value={exportSubCategory}
+                    onChange={(e) => {
+                      setExportSubCategory(e.target.value);
+                      setExportError('');
+                    }}
+                    className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-sm focus:outline-none focus:border-saffron"
+                  >
+                    <option value="All">
+                      {exportCategory === 'Books'
+                        ? 'All Languages'
+                        : 'All Sub-Categories'}
+                    </option>
+                    {exportSubCategoryOptions.map((sub) => (
+                      <option key={sub} value={sub}>
+                        {sub}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-bold text-peacock uppercase mb-1.5">
+                  File Format
+                </label>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setExportFormat('excel')}
+                    className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-lg border text-xs font-semibold transition cursor-pointer ${
+                      exportFormat === 'excel'
+                        ? 'bg-peacock text-white border-peacock shadow-xs'
+                        : 'bg-white text-stone-700 border-stone-300 hover:border-saffron'
+                    }`}
+                  >
+                    <FileSpreadsheet className="w-4 h-4" />
+                    <span>Excel (.xls)</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setExportFormat('pdf')}
+                    className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-lg border text-xs font-semibold transition cursor-pointer ${
+                      exportFormat === 'pdf'
+                        ? 'bg-peacock text-white border-peacock shadow-xs'
+                        : 'bg-white text-stone-700 border-stone-300 hover:border-saffron'
+                    }`}
+                  >
+                    <FileText className="w-4 h-4" />
+                    <span>PDF</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setIsExportStockModalOpen(false)}
+                  className="px-4 py-2 rounded-lg border border-stone-300 text-sm font-medium text-stone-600 hover:bg-stone-100 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-saffron hover:bg-saffronDark text-white text-sm font-semibold shadow cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  {exportFormat === 'excel' ? 'Download Excel' : 'Download PDF'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* DOWNLOAD ACTIVITY EXCEL MODAL (ADMIN ONLY) */}
+      {isAdmin && isDownloadModalOpen && (
+        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+          <div className="bg-cream border-2 border-gold rounded-2xl w-full max-w-sm shadow-2xl overflow-hidden text-left">
+            <div className="bg-peacock text-white px-5 py-3.5 flex items-center justify-between">
+              <h2 className="font-bold text-base text-white">
+                Download Activity Report
+              </h2>
+              <button
+                type="button"
+                onClick={() => setIsDownloadModalOpen(false)}
+                className="text-stone-300 hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={handleDownloadActivityExcel}
+              className="p-5 space-y-4"
+            >
+              {downloadError && (
+                <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs">
+                  {downloadError}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-bold text-peacock uppercase mb-1">
+                  Date From *
+                </label>
+                <input
+                  type="date"
+                  required
+                  value={dateFrom}
+                  max={dateTo || undefined}
+                  onChange={(e) => {
+                    setDateFrom(e.target.value);
+                    setDownloadError('');
+                  }}
+                  className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-sm focus:outline-none focus:border-saffron"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-peacock uppercase mb-1">
+                  Date To *
+                </label>
+                <input
+                  type="date"
+                  required
+                  value={dateTo}
+                  min={dateFrom || undefined}
+                  onChange={(e) => {
+                    setDateTo(e.target.value);
+                    setDownloadError('');
+                  }}
+                  className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-sm focus:outline-none focus:border-saffron"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setIsDownloadModalOpen(false)}
+                  className="px-4 py-2 rounded-lg border border-stone-300 text-sm font-medium text-stone-600 hover:bg-stone-100 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isDownloadingLogs}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-saffron hover:bg-saffronDark disabled:opacity-60 text-white text-sm font-semibold shadow cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  {isDownloadingLogs ? 'Downloading...' : 'Download Excel'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* UPDATE SALES MODAL (TRANSACTION-SAFE + LIVE STOCK) */}
+      {liveSalesItem && (
         <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
           <div className="bg-cream border-2 border-gold rounded-2xl w-full max-w-sm shadow-2xl overflow-hidden text-left">
             <div className="bg-peacock text-white px-5 py-3.5 flex items-center justify-between">
@@ -1398,15 +3012,15 @@ export default function App() {
             <form onSubmit={handleSaveSales} className="p-5 space-y-4">
               <div className="p-3 rounded-xl bg-sandalwood/70 border border-gold/40">
                 <p className="text-xs font-semibold uppercase text-peacock/70">
-                  {salesItem.category}
+                  {liveSalesItem.category}
                 </p>
                 <p className="font-bold text-stone-900 text-sm mt-0.5">
-                  {salesItem.name}
+                  {liveSalesItem.name}
                 </p>
                 <p className="text-xs text-stone-600 mt-1">
                   Current Stock:{' '}
                   <span className="font-bold text-peacock">
-                    {salesItem.stock}
+                    {liveSalesItem.stock}
                   </span>
                 </p>
               </div>
@@ -1424,7 +3038,7 @@ export default function App() {
                 <input
                   type="number"
                   min="1"
-                  max={Number(salesItem.stock) || 0}
+                  max={Number(liveSalesItem.stock) || 0}
                   required
                   autoFocus
                   value={salesCount}
@@ -1436,11 +3050,11 @@ export default function App() {
                   className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-sm focus:outline-none focus:border-saffron"
                 />
                 {Number(salesCount) > 0 &&
-                  Number(salesCount) <= Number(salesItem.stock) && (
+                  Number(salesCount) <= Number(liveSalesItem.stock) && (
                     <p className="text-xs text-emerald-700 font-medium mt-1.5">
                       Remaining stock after deduction:{' '}
                       <span className="font-bold">
-                        {Number(salesItem.stock) -
+                        {Number(liveSalesItem.stock) -
                           Math.floor(Number(salesCount))}
                       </span>
                     </p>
@@ -1457,10 +3071,11 @@ export default function App() {
                 </button>
                 <button
                   type="submit"
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-saffron hover:bg-saffronDark text-white text-sm font-semibold shadow cursor-pointer"
+                  disabled={isSavingSales}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-saffron hover:bg-saffronDark disabled:opacity-60 text-white text-sm font-semibold shadow cursor-pointer"
                 >
                   <Check className="w-4 h-4" />
-                  Confirm Sales
+                  {isSavingSales ? 'Saving...' : 'Confirm Sales'}
                 </button>
               </div>
             </form>
@@ -1468,8 +3083,8 @@ export default function App() {
         </div>
       )}
 
-      {/* ADD / EDIT ITEM MODAL */}
-      {isModalOpen && (
+      {/* ADD / EDIT ITEM MODAL (ADMIN ONLY) */}
+      {isAdmin && isModalOpen && (
         <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
           <div className="bg-cream border-2 border-gold rounded-2xl w-full max-w-md shadow-2xl overflow-hidden text-left">
             <div className="bg-peacock text-white px-5 py-3.5 flex items-center justify-between">
@@ -1486,6 +3101,12 @@ export default function App() {
             </div>
 
             <form onSubmit={handleSaveItem} className="p-5 space-y-3.5">
+              {itemModalError && (
+                <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs">
+                  {itemModalError}
+                </div>
+              )}
+
               <div>
                 <label className="block text-xs font-bold text-peacock uppercase mb-1">
                   Item Name *
@@ -1656,10 +3277,15 @@ export default function App() {
                 </button>
                 <button
                   type="submit"
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-saffron hover:bg-saffronDark text-white text-sm font-semibold shadow cursor-pointer"
+                  disabled={isSavingItem}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-saffron hover:bg-saffronDark disabled:opacity-60 text-white text-sm font-semibold shadow cursor-pointer"
                 >
                   <Check className="w-4 h-4" />
-                  {editingItem ? 'Save Changes' : 'Add to Inventory'}
+                  {isSavingItem
+                    ? 'Saving...'
+                    : editingItem
+                    ? 'Save Changes'
+                    : 'Add to Inventory'}
                 </button>
               </div>
             </form>
@@ -1667,8 +3293,8 @@ export default function App() {
         </div>
       )}
 
-      {/* MAIN ADD / EDIT CATEGORY POPUP */}
-      {isCategoryModalOpen && (
+      {/* MAIN ADD / EDIT CATEGORY POPUP (ADMIN ONLY) */}
+      {isAdmin && isCategoryModalOpen && (
         <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
           <div className="bg-cream border-2 border-gold rounded-2xl w-full max-w-md shadow-2xl overflow-hidden text-left">
             <div className="bg-peacock text-white px-5 py-3.5 flex items-center justify-between">
@@ -1691,7 +3317,6 @@ export default function App() {
                 </div>
               )}
 
-              {/* Field 1: Category Name */}
               <div>
                 <label className="block text-xs font-bold text-peacock uppercase mb-1">
                   Category *
@@ -1706,7 +3331,6 @@ export default function App() {
                 />
               </div>
 
-              {/* Field 2 & 3: Non-editable Sub-Category field + Plus Sign Button */}
               <div>
                 <label className="block text-xs font-bold text-peacock uppercase mb-1">
                   Sub-Categories
@@ -1758,7 +3382,7 @@ export default function App() {
       )}
 
       {/* NESTED POPUP: ADD MULTIPLE SUB-CATEGORIES + DETAILS */}
-      {isSubCatModalOpen && (
+      {isAdmin && isSubCatModalOpen && (
         <div className="fixed inset-0 bg-black/60 z-[60] flex items-center justify-center p-4">
           <div className="bg-cream border-2 border-gold rounded-2xl w-full max-w-md shadow-2xl overflow-hidden text-left">
             <div className="bg-peacock text-white px-5 py-3.5 flex items-center justify-between">
@@ -1840,7 +3464,6 @@ export default function App() {
                 ))}
               </div>
 
-              {/* Plus Button to Add More Sub-Categories */}
               <button
                 type="button"
                 onClick={handleAddSubCatRow}
@@ -1872,7 +3495,7 @@ export default function App() {
       )}
 
       {/* DELETE CATEGORY CONFIRMATION MODAL */}
-      {categoryToDelete && (
+      {isAdmin && categoryToDelete && (
         <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
           <div className="bg-cream border-2 border-gold rounded-2xl w-full max-w-sm shadow-2xl overflow-hidden text-left">
             <div className="bg-peacock text-white px-5 py-3.5 flex items-center justify-between">
@@ -1921,7 +3544,7 @@ export default function App() {
       )}
 
       {/* DELETE STOCK ITEM CONFIRMATION MODAL */}
-      {itemToDelete && (
+      {isAdmin && itemToDelete && (
         <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
           <div className="bg-cream border-2 border-gold rounded-2xl w-full max-w-sm shadow-2xl overflow-hidden text-left">
             <div className="bg-peacock text-white px-5 py-3.5 flex items-center justify-between">
