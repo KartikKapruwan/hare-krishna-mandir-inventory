@@ -5,6 +5,11 @@ import {
   updateProfile,
   sendEmailVerification,
   sendPasswordResetEmail,
+  verifyPasswordResetCode,
+  confirmPasswordReset,
+  updatePassword,
+  reauthenticateWithCredential,
+  EmailAuthProvider,
   onAuthStateChanged,
   signOut,
 } from 'firebase/auth';
@@ -56,6 +61,8 @@ import {
 import { auth, db } from './firebase';
 
 const ADMIN_EMAILS = ['admin@harekrishnamandir.com', 'admin@hkm.com'];
+const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
+const SESSION_KEY_PREFIX = 'hkm_session_start_';
 
 const DEFAULT_CATEGORIES = [
   'Books',
@@ -96,6 +103,21 @@ const escapeHtml = (val) =>
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
 
+const validateStrongPassword = (pwd) => ({
+  minLength: pwd.length >= 6,
+  uppercase: /[A-Z]/.test(pwd),
+  lowercase: /[a-z]/.test(pwd),
+  number: /[0-9]/.test(pwd),
+  special: /[^A-Za-z0-9]/.test(pwd),
+});
+
+const isPasswordValid = (checks) =>
+  checks.minLength &&
+  checks.uppercase &&
+  checks.lowercase &&
+  checks.number &&
+  checks.special;
+
 export default function App() {
   const [user, setUser] = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
@@ -110,6 +132,24 @@ export default function App() {
   const [fieldErrors, setFieldErrors] = useState({});
   const [resetSuccessMessage, setResetSuccessMessage] = useState('');
   const [authSubmitting, setAuthSubmitting] = useState(false);
+
+  // Email Action Link Password Reset State (?mode=resetPassword&oobCode=...)
+  const [oobCode, setOobCode] = useState('');
+  const [oobEmail, setOobEmail] = useState('');
+  const [oobNewPassword, setOobNewPassword] = useState('');
+  const [oobConfirmPassword, setOobConfirmPassword] = useState('');
+  const [oobError, setOobError] = useState('');
+  const [oobSuccess, setOobSuccess] = useState('');
+  const [oobLoading, setOobLoading] = useState(false);
+
+  // Logged-In Change / Reset Password Modal State
+  const [isResetPwdModalOpen, setIsResetPwdModalOpen] = useState(false);
+  const [currentPwd, setCurrentPwd] = useState('');
+  const [newPwd, setNewPwd] = useState('');
+  const [confirmNewPwd, setConfirmNewPwd] = useState('');
+  const [resetModalError, setResetModalError] = useState('');
+  const [resetModalSuccess, setResetModalSuccess] = useState('');
+  const [isUpdatingPwd, setIsUpdatingPwd] = useState(false);
 
   // Verification & User Profile / Role State
   const [verificationMessage, setVerificationMessage] = useState('');
@@ -204,15 +244,41 @@ export default function App() {
 
   // Password rule checks (matching Firebase Console password policy)
   const passwordChecks = useMemo(
-    () => ({
-      minLength: password.length >= 6,
-      uppercase: /[A-Z]/.test(password),
-      lowercase: /[a-z]/.test(password),
-      number: /[0-9]/.test(password),
-      special: /[^A-Za-z0-9]/.test(password),
-    }),
+    () => validateStrongPassword(password),
     [password]
   );
+  const modalPasswordChecks = useMemo(
+    () => validateStrongPassword(newPwd),
+    [newPwd]
+  );
+  const oobPasswordChecks = useMemo(
+    () => validateStrongPassword(oobNewPassword),
+    [oobNewPassword]
+  );
+
+  // Detect Firebase Password Reset Action Link (?mode=resetPassword&oobCode=...)
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const mode = params.get('mode');
+    const code = params.get('oobCode');
+
+    if (mode === 'resetPassword' && code) {
+      setOobCode(code);
+      setOobLoading(true);
+      verifyPasswordResetCode(auth, code)
+        .then((verifiedEmail) => {
+          setOobEmail(verifiedEmail);
+        })
+        .catch(() => {
+          setOobError(
+            'This password reset link is invalid or has already expired. Please request a new reset link.'
+          );
+        })
+        .finally(() => {
+          setOobLoading(false);
+        });
+    }
+  }, []);
 
   // Listen to Auth state
   useEffect(() => {
@@ -229,6 +295,57 @@ export default function App() {
     });
     return () => unsubscribe();
   }, []);
+
+  // Auto-Logout Non-Admin Users After 3 Days (72 Hours)
+  useEffect(() => {
+    if (!user || profileLoading || isAdmin) return;
+
+    const storageKey = `${SESSION_KEY_PREFIX}${user.uid}`;
+    let sessionStart = Number(localStorage.getItem(storageKey));
+
+    if (!sessionStart || Number.isNaN(sessionStart)) {
+      const firebaseSignInMs = user.metadata?.lastSignInTime
+        ? new Date(user.metadata.lastSignInTime).getTime()
+        : Date.now();
+      sessionStart = Number.isNaN(firebaseSignInMs)
+        ? Date.now()
+        : firebaseSignInMs;
+      localStorage.setItem(storageKey, String(sessionStart));
+    }
+
+    const forceExpireLogout = () => {
+      localStorage.removeItem(storageKey);
+      setFullName('');
+      setEmail('');
+      setPassword('');
+      setAuthMode('login');
+      setAuthError(
+        'Your 3-day session has expired for security. Please sign in again.'
+      );
+      signOut(auth);
+    };
+
+    const elapsed = Date.now() - sessionStart;
+    if (elapsed >= THREE_DAYS_MS) {
+      forceExpireLogout();
+      return;
+    }
+
+    const remainingMs = THREE_DAYS_MS - elapsed;
+    const expiryTimer = setTimeout(forceExpireLogout, remainingMs);
+    const periodicCheck = setInterval(() => {
+      const currentStart =
+        Number(localStorage.getItem(storageKey)) || sessionStart;
+      if (Date.now() - currentStart >= THREE_DAYS_MS) {
+        forceExpireLogout();
+      }
+    }, 60 * 1000);
+
+    return () => {
+      clearTimeout(expiryTimer);
+      clearInterval(periodicCheck);
+    };
+  }, [user, profileLoading, isAdmin]);
 
   // Listen to Current User's Firestore Profile (`users/{uid}`)
   useEffect(() => {
@@ -502,6 +619,10 @@ export default function App() {
           trimmedEmail,
           password
         );
+        localStorage.setItem(
+          `${SESSION_KEY_PREFIX}${cred.user.uid}`,
+          String(Date.now())
+        );
         setEmailVerified(Boolean(cred.user.emailVerified));
       } catch (err) {
         if (
@@ -548,13 +669,7 @@ export default function App() {
       return;
     }
 
-    if (
-      !passwordChecks.minLength ||
-      !passwordChecks.uppercase ||
-      !passwordChecks.lowercase ||
-      !passwordChecks.number ||
-      !passwordChecks.special
-    ) {
+    if (!isPasswordValid(passwordChecks)) {
       setFieldErrors({ password: true });
       setAuthError(
         'Password must be at least 6 characters and include an uppercase letter, a lowercase letter, a number, and a special character.'
@@ -568,6 +683,10 @@ export default function App() {
         auth,
         trimmedEmail,
         password
+      );
+      localStorage.setItem(
+        `${SESSION_KEY_PREFIX}${cred.user.uid}`,
+        String(Date.now())
       );
       await updateProfile(cred.user, { displayName: trimmedName });
       await setDoc(doc(db, 'users', cred.user.uid), {
@@ -600,6 +719,129 @@ export default function App() {
       }
     } finally {
       setAuthSubmitting(false);
+    }
+  };
+
+  // Complete Password Reset from Email Link (?mode=resetPassword&oobCode=...)
+  const handleConfirmOobReset = async (e) => {
+    e.preventDefault();
+    setOobError('');
+    setOobSuccess('');
+
+    if (!oobNewPassword || !oobConfirmPassword) {
+      setOobError('Please enter and confirm your new password.');
+      return;
+    }
+
+    if (!isPasswordValid(oobPasswordChecks)) {
+      setOobError(
+        'Password must be at least 6 characters and include an uppercase letter, a lowercase letter, a number, and a special character.'
+      );
+      return;
+    }
+
+    if (oobNewPassword !== oobConfirmPassword) {
+      setOobError('New password and confirm password do not match.');
+      return;
+    }
+
+    setOobLoading(true);
+    try {
+      await confirmPasswordReset(auth, oobCode, oobNewPassword);
+      setOobSuccess(
+        'Your password has been reset successfully! You can now sign in with your new password.'
+      );
+      setOobNewPassword('');
+      setOobConfirmPassword('');
+      window.history.replaceState({}, document.title, window.location.pathname);
+    } catch (err) {
+      setOobError(
+        err.message ||
+          'Failed to reset password. Please request a fresh reset link.'
+      );
+    } finally {
+      setOobLoading(false);
+    }
+  };
+
+  // Logged-In User Password Reset / Update Modal
+  const openResetPwdModal = () => {
+    setCurrentPwd('');
+    setNewPwd('');
+    setConfirmNewPwd('');
+    setResetModalError('');
+    setResetModalSuccess('');
+    setIsResetPwdModalOpen(true);
+  };
+
+  const handleLoggedInPasswordUpdate = async (e) => {
+    e.preventDefault();
+    setResetModalError('');
+    setResetModalSuccess('');
+
+    if (!currentPwd || !newPwd || !confirmNewPwd) {
+      setResetModalError('Please fill in all password fields.');
+      return;
+    }
+
+    if (!isPasswordValid(modalPasswordChecks)) {
+      setResetModalError(
+        'New password must be at least 6 characters and include an uppercase letter, a lowercase letter, a number, and a special character.'
+      );
+      return;
+    }
+
+    if (newPwd !== confirmNewPwd) {
+      setResetModalError('New password and confirm password do not match.');
+      return;
+    }
+
+    if (currentPwd === newPwd) {
+      setResetModalError(
+        'New password must be different from your current password.'
+      );
+      return;
+    }
+
+    setIsUpdatingPwd(true);
+    try {
+      const credential = EmailAuthProvider.credential(user.email, currentPwd);
+      await reauthenticateWithCredential(user, credential);
+      await updatePassword(user, newPwd);
+      setResetModalSuccess('Password updated successfully!');
+      setCurrentPwd('');
+      setNewPwd('');
+      setConfirmNewPwd('');
+    } catch (err) {
+      if (
+        err.code === 'auth/wrong-password' ||
+        err.code === 'auth/invalid-credential'
+      ) {
+        setResetModalError('Current password is incorrect.');
+      } else {
+        setResetModalError(
+          err.message || 'Unable to update password. Please try again.'
+        );
+      }
+    } finally {
+      setIsUpdatingPwd(false);
+    }
+  };
+
+  const handleSendResetEmailFromModal = async () => {
+    if (!user?.email) return;
+    setResetModalError('');
+    setResetModalSuccess('');
+    setIsUpdatingPwd(true);
+    try {
+      await sendPasswordResetEmail(auth, user.email);
+      setResetModalSuccess(
+        `A password reset link has been sent to ${user.email}.`
+      );
+    } catch (err) {
+      setResetModalError(err.message || 'Failed to send reset link.');
+    } finally {
+      setIsUpdatingPwd(false);
     }
   };
 
@@ -661,6 +903,9 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    if (user?.uid) {
+      localStorage.removeItem(`${SESSION_KEY_PREFIX}${user.uid}`);
+    }
     setFullName('');
     setEmail('');
     setPassword('');
@@ -1729,6 +1974,167 @@ export default function App() {
     );
   }
 
+  // SCREEN 0: IN-APP PASSWORD RESET HANDLER (FROM EMAIL LINK)
+  if (oobCode) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-sandalwood px-4 py-8">
+        <div className="w-full max-w-md bg-cream border-2 border-gold/60 rounded-2xl shadow-xl overflow-hidden text-left">
+          <div className="bg-peacock text-white px-6 py-6 text-center border-b-4 border-saffron">
+            <div className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-saffron/20 border border-gold text-gold mb-2">
+              <KeyRound className="w-6 h-6" />
+            </div>
+            <h1 className="text-xl font-bold text-white">Set New Password</h1>
+            <p className="text-xs text-stone-300 mt-1">
+              {oobEmail ? `Account: ${oobEmail}` : 'Hare Krishna Mandir'}
+            </p>
+          </div>
+
+          <form
+            onSubmit={handleConfirmOobReset}
+            autoComplete="off"
+            noValidate
+            className="p-6 space-y-4"
+          >
+            {oobError && (
+              <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm">
+                {oobError}
+              </div>
+            )}
+
+            {oobSuccess ? (
+              <div className="space-y-4">
+                <div className="p-3.5 rounded-lg bg-emerald-50 border border-emerald-300 text-emerald-800 text-sm leading-relaxed">
+                  {oobSuccess}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOobCode('');
+                    setOobSuccess('');
+                    setAuthMode('login');
+                  }}
+                  className="w-full py-2.5 rounded-lg bg-saffron hover:bg-saffronDark text-white font-semibold shadow transition cursor-pointer"
+                >
+                  Continue to Sign In
+                </button>
+              </div>
+            ) : (
+              <>
+                <div>
+                  <label className="block text-sm font-semibold text-peacock mb-1">
+                    New Password *
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={oobNewPassword}
+                    onChange={(e) => setOobNewPassword(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-lg border border-stone-300 bg-white focus:outline-none focus:border-saffron"
+                    placeholder="Create strong password"
+                  />
+
+                  <div className="mt-2 grid grid-cols-2 gap-1 text-[11px]">
+                    <span
+                      className={
+                        oobPasswordChecks.minLength
+                          ? 'text-emerald-700 font-semibold'
+                          : 'text-stone-500'
+                      }
+                    >
+                      {oobPasswordChecks.minLength ? '✓' : '•'} Min. 6
+                      characters
+                    </span>
+                    <span
+                      className={
+                        oobPasswordChecks.uppercase
+                          ? 'text-emerald-700 font-semibold'
+                          : 'text-stone-500'
+                      }
+                    >
+                      {oobPasswordChecks.uppercase ? '✓' : '•'} 1 uppercase
+                      letter
+                    </span>
+                    <span
+                      className={
+                        oobPasswordChecks.lowercase
+                          ? 'text-emerald-700 font-semibold'
+                          : 'text-stone-500'
+                      }
+                    >
+                      {oobPasswordChecks.lowercase ? '✓' : '•'} 1 lowercase
+                      letter
+                    </span>
+                    <span
+                      className={
+                        oobPasswordChecks.number
+                          ? 'text-emerald-700 font-semibold'
+                          : 'text-stone-500'
+                      }
+                    >
+                      {oobPasswordChecks.number ? '✓' : '•'} 1 number
+                    </span>
+                    <span
+                      className={
+                        oobPasswordChecks.special
+                          ? 'text-emerald-700 font-semibold'
+                          : 'text-stone-500'
+                      }
+                    >
+                      {oobPasswordChecks.special ? '✓' : '•'} 1 special
+                      character
+                    </span>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-semibold text-peacock mb-1">
+                    Confirm New Password *
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={oobConfirmPassword}
+                    onChange={(e) => setOobConfirmPassword(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-lg border border-stone-300 bg-white focus:outline-none focus:border-saffron"
+                    placeholder="Re-enter new password"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={oobLoading}
+                  className="w-full py-3 rounded-lg bg-saffron hover:bg-saffronDark disabled:opacity-60 text-white font-semibold shadow transition cursor-pointer"
+                >
+                  {oobLoading ? 'Updating...' : 'Save New Password'}
+                </button>
+
+                <div className="pt-2 border-t border-stone-200 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      window.history.replaceState(
+                        {},
+                        document.title,
+                        window.location.pathname
+                      );
+                      setOobCode('');
+                      setOobError('');
+                      setAuthMode('login');
+                    }}
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-peacock hover:text-saffron transition cursor-pointer"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    Back to Sign In
+                  </button>
+                </div>
+              </>
+            )}
+          </form>
+        </div>
+      </div>
+    );
+  }
+
   // SCREEN 1: SIGN IN / SIGN UP / FORGOT PASSWORD
   if (!user) {
     return (
@@ -2163,27 +2569,67 @@ export default function App() {
   // SCREEN 4: APPROVED DASHBOARD (ADMIN vs NORMAL USER)
   return (
     <div className="min-h-screen bg-cream pb-16 text-left">
-      {/* Top Devotional Header (Non-sticky, Centered Greeting) */}
+      {/* Top Devotional Header (Responsive, Zero-Overlap Layout) */}
       <header className="bg-peacock text-white border-b-4 border-saffron shadow-md">
-        <div className="max-w-6xl mx-auto px-4 py-3.5 grid grid-cols-2 md:grid-cols-3 items-center gap-3">
-          {/* Left: Mandir Branding */}
-          <div className="flex items-center gap-3 justify-self-start">
-            <div className="w-10 h-10 rounded-full bg-saffron flex items-center justify-center text-white font-bold shadow shrink-0">
-              <BookOpen className="w-5 h-5" />
+        <div className="max-w-6xl mx-auto px-4 py-3.5 space-y-3">
+          {/* Primary Header Row */}
+          <div className="flex items-center justify-between gap-3">
+            {/* Left: Mandir Branding */}
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-full bg-saffron flex items-center justify-center text-white font-bold shadow shrink-0">
+                <BookOpen className="w-5 h-5" />
+              </div>
+              <div className="flex flex-col justify-center min-w-0">
+                <p className="m-0 text-[10px] sm:text-[11px] uppercase tracking-widest text-gold font-semibold leading-none truncate">
+                  Hare Krishna • Inventory Seva
+                </p>
+                <h1 className="m-0 mt-1.5 text-base sm:text-xl font-bold leading-none text-white truncate">
+                  Hare Krishna Mandir
+                </h1>
+              </div>
             </div>
-            <div className="flex flex-col justify-center">
-              <p className="m-0 text-[11px] uppercase tracking-widest text-gold font-semibold leading-none">
-                Hare Krishna • Inventory Seva
+
+            {/* Center (Desktop): Clean Devotional Greeting */}
+            <div className="hidden md:block text-center px-2">
+              <p className="m-0 text-sm lg:text-base font-medium text-stone-100 tracking-wide whitespace-nowrap">
+                Hare Krishna,{' '}
+                <span className="font-bold text-gold">
+                  {isAdmin
+                    ? 'Admin'
+                    : userProfile?.name ||
+                      user?.displayName ||
+                      user?.email?.split('@')[0] ||
+                      'Devotee'}
+                </span>
               </p>
-              <h1 className="m-0 mt-1.5 text-lg sm:text-xl font-bold leading-none text-white">
-                Hare Krishna Mandir
-              </h1>
+            </div>
+
+            {/* Right: Account Actions (Reset Password & Sign Out) */}
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={openResetPwdModal}
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-lg bg-white/10 hover:bg-white/20 border border-white/15 text-stone-200 hover:text-white text-xs sm:text-sm font-medium whitespace-nowrap transition cursor-pointer"
+                title="Reset Password"
+              >
+                <KeyRound className="w-4 h-4 text-gold shrink-0" />
+                <span className="hidden sm:inline">Reset Password</span>
+              </button>
+
+              <button
+                onClick={handleLogout}
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-lg bg-white/10 hover:bg-red-500/20 border border-white/15 hover:border-red-400/40 text-stone-200 hover:text-white text-xs sm:text-sm font-medium whitespace-nowrap transition cursor-pointer"
+                title="Sign Out"
+              >
+                <LogOut className="w-4 h-4 text-gold shrink-0" />
+                <span className="hidden sm:inline">Sign Out</span>
+              </button>
             </div>
           </div>
 
-          {/* Center: Clean Devotional Greeting */}
-          <div className="col-span-2 md:col-span-1 order-3 md:order-2 text-center border-t border-white/10 md:border-none pt-2 md:pt-0">
-            <p className="m-0 text-sm sm:text-base font-medium text-stone-100 tracking-wide">
+          {/* Mobile Greeting Row */}
+          <div className="md:hidden text-center border-t border-white/10 pt-2">
+            <p className="m-0 text-sm font-medium text-stone-100 tracking-wide">
               Hare Krishna,{' '}
               <span className="font-bold text-gold">
                 {isAdmin
@@ -2196,59 +2642,46 @@ export default function App() {
             </p>
           </div>
 
-          {/* Right: Admin Actions & Sign Out */}
-          <div className="flex items-center gap-2 justify-self-end order-2 md:order-3">
-            {isAdmin && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setIsUsersModalOpen(true)}
-                  className={`relative inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium transition cursor-pointer ${
-                    pendingUsers.length > 0
-                      ? 'bg-amber-500/20 border border-gold text-gold hover:bg-amber-500/30'
-                      : 'bg-white/10 hover:bg-white/20 text-white'
-                  }`}
-                  title="Manage User Access Requests"
-                >
-                  <Users className="w-4 h-4 text-gold" />
-                  <span className="hidden lg:inline">Users</span>
-                  {pendingUsers.length > 0 && (
-                    <span className="inline-flex items-center justify-center px-1.5 py-0.5 text-[11px] font-bold rounded-full bg-saffron text-white">
-                      {pendingUsers.length}
-                    </span>
-                  )}
-                </button>
+          {/* Admin Toolbar Row (Clean, Non-Overlapping on All Screen Sizes) */}
+          {isAdmin && (
+            <div className="flex flex-wrap items-center justify-center sm:justify-end gap-2 border-t border-white/10 pt-2.5">
+              <button
+                type="button"
+                onClick={() => setIsUsersModalOpen(true)}
+                className={`relative inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium whitespace-nowrap transition cursor-pointer ${
+                  pendingUsers.length > 0
+                    ? 'bg-amber-500/20 border border-gold text-gold hover:bg-amber-500/30'
+                    : 'bg-white/10 hover:bg-white/20 text-white'
+                }`}
+                title="Manage User Access Requests"
+              >
+                <Users className="w-4 h-4 text-gold shrink-0" />
+                <span>Users</span>
+                {pendingUsers.length > 0 && (
+                  <span className="inline-flex items-center justify-center px-1.5 py-0.5 text-[11px] font-bold rounded-full bg-saffron text-white">
+                    {pendingUsers.length}
+                  </span>
+                )}
+              </button>
 
-                <button
-                  onClick={openExportStockModal}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-sm font-medium transition cursor-pointer"
-                  title="Export Stock as Excel or PDF"
-                >
-                  <Download className="w-4 h-4 text-gold" />
-                  <span className="hidden lg:inline">Export Stock</span>
-                </button>
+              <button
+                onClick={openExportStockModal}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs sm:text-sm font-medium whitespace-nowrap transition cursor-pointer"
+                title="Export Stock as Excel or PDF"
+              >
+                <Download className="w-4 h-4 text-gold shrink-0" />
+                <span>Export Stock</span>
+              </button>
 
-                <button
-                  onClick={() => openModal()}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-saffron hover:bg-saffronDark text-white text-sm font-semibold shadow transition cursor-pointer"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span className="hidden sm:inline">Add Item</span>
-                </button>
-              </>
-            )}
-
-            <button
-              onClick={handleLogout}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/10 hover:bg-red-500/20 border border-white/15 hover:border-red-400/40 text-stone-200 hover:text-white text-xs sm:text-sm font-medium transition cursor-pointer"
-              title="Sign Out"
-            >
-              <LogOut className="w-4 h-4 text-gold" />
-              <span className={isAdmin ? 'hidden lg:inline' : 'inline'}>
-                Sign Out
-              </span>
-            </button>
-          </div>
+              <button
+                onClick={() => openModal()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-saffron hover:bg-saffronDark text-white text-xs sm:text-sm font-semibold whitespace-nowrap shadow transition cursor-pointer"
+              >
+                <Plus className="w-4 h-4 shrink-0" />
+                <span>Add Item</span>
+              </button>
+            </div>
+          )}
         </div>
       </header>
 
@@ -2669,6 +3102,179 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {/* RESET / CHANGE PASSWORD MODAL (LOGGED-IN USERS & ADMINS) */}
+      {isResetPwdModalOpen && (
+        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+          <div className="bg-cream border-2 border-gold rounded-2xl w-full max-w-md shadow-2xl overflow-hidden text-left">
+            <div className="bg-peacock text-white px-5 py-3.5 flex items-center justify-between">
+              <h2 className="font-bold text-base text-white">Reset Password</h2>
+              <button
+                type="button"
+                onClick={() => setIsResetPwdModalOpen(false)}
+                className="text-stone-300 hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {resetModalSuccess ? (
+              <div className="p-5 space-y-4">
+                <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-800 text-sm leading-relaxed flex items-center gap-2.5">
+                  <Check className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>{resetModalSuccess}</span>
+                </div>
+
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setIsResetPwdModalOpen(false)}
+                    className="px-4 py-2 rounded-lg bg-saffron hover:bg-saffronDark text-white text-xs font-semibold shadow cursor-pointer"
+                  >
+                    Done
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form
+                onSubmit={handleLoggedInPasswordUpdate}
+                autoComplete="off"
+                noValidate
+                className="p-5 space-y-3.5"
+              >
+                {resetModalError && (
+                  <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs">
+                    {resetModalError}
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-bold text-peacock uppercase mb-1">
+                    Current Password *
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="current-password"
+                    value={currentPwd}
+                    onChange={(e) => setCurrentPwd(e.target.value)}
+                    placeholder="Enter current password"
+                    className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-sm focus:outline-none focus:border-saffron"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-peacock uppercase mb-1">
+                    New Password *
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={newPwd}
+                    onChange={(e) => setNewPwd(e.target.value)}
+                    placeholder="Create strong new password"
+                    className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-sm focus:outline-none focus:border-saffron"
+                  />
+
+                  <div className="mt-2 grid grid-cols-2 gap-1 text-[11px]">
+                    <span
+                      className={
+                        modalPasswordChecks.minLength
+                          ? 'text-emerald-700 font-semibold'
+                          : 'text-stone-500'
+                      }
+                    >
+                      {modalPasswordChecks.minLength ? '✓' : '•'} Min. 6
+                      characters
+                    </span>
+                    <span
+                      className={
+                        modalPasswordChecks.uppercase
+                          ? 'text-emerald-700 font-semibold'
+                          : 'text-stone-500'
+                      }
+                    >
+                      {modalPasswordChecks.uppercase ? '✓' : '•'} 1 uppercase
+                      letter
+                    </span>
+                    <span
+                      className={
+                        modalPasswordChecks.lowercase
+                          ? 'text-emerald-700 font-semibold'
+                          : 'text-stone-500'
+                      }
+                    >
+                      {modalPasswordChecks.lowercase ? '✓' : '•'} 1 lowercase
+                      letter
+                    </span>
+                    <span
+                      className={
+                        modalPasswordChecks.number
+                          ? 'text-emerald-700 font-semibold'
+                          : 'text-stone-500'
+                      }
+                    >
+                      {modalPasswordChecks.number ? '✓' : '•'} 1 number
+                    </span>
+                    <span
+                      className={
+                        modalPasswordChecks.special
+                          ? 'text-emerald-700 font-semibold'
+                          : 'text-stone-500'
+                      }
+                    >
+                      {modalPasswordChecks.special ? '✓' : '•'} 1 special
+                      character
+                    </span>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-peacock uppercase mb-1">
+                    Confirm New Password *
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={confirmNewPwd}
+                    onChange={(e) => setConfirmNewPwd(e.target.value)}
+                    placeholder="Re-enter new password"
+                    className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-sm focus:outline-none focus:border-saffron"
+                  />
+                </div>
+
+                <div className="pt-1 flex items-center justify-between gap-2 border-t border-stone-200">
+                  <button
+                    type="button"
+                    disabled={isUpdatingPwd}
+                    onClick={handleSendResetEmailFromModal}
+                    className="text-xs font-semibold text-peacock hover:text-saffron transition cursor-pointer"
+                  >
+                    Send reset link to email instead
+                  </button>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setIsResetPwdModalOpen(false)}
+                      className="px-3.5 py-2 rounded-lg border border-stone-300 text-xs font-medium text-stone-600 hover:bg-stone-100 cursor-pointer"
+                    >
+                      Close
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={isUpdatingPwd}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-saffron hover:bg-saffronDark disabled:opacity-60 text-white text-xs font-semibold shadow cursor-pointer"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      {isUpdatingPwd ? 'Updating...' : 'Update Password'}
+                    </button>
+                  </div>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* MANAGE USERS & ACCESS REQUESTS MODAL (ADMIN ONLY) */}
       {isAdmin &&
