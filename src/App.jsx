@@ -7,7 +7,6 @@ import {
   sendPasswordResetEmail,
   verifyPasswordResetCode,
   confirmPasswordReset,
-  updatePassword,
   reauthenticateWithCredential,
   EmailAuthProvider,
   onAuthStateChanged,
@@ -50,6 +49,8 @@ import {
   ShieldAlert,
   UserCheck,
   Users,
+  UserCircle,
+  Lock,
   Bell,
   RefreshCw,
   Clock,
@@ -103,6 +104,12 @@ const escapeHtml = (val) =>
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
 
+const formatFullName = (first, middle, last) =>
+  [first, middle, last]
+    .map((part) => (part || '').trim())
+    .filter(Boolean)
+    .join(' ');
+
 const validateStrongPassword = (pwd) => ({
   minLength: pwd.length >= 6,
   uppercase: /[A-Z]/.test(pwd),
@@ -125,7 +132,10 @@ export default function App() {
 
   // Auth Form State (Sign In vs Sign Up vs Forgot Password)
   const [authMode, setAuthMode] = useState('login'); // 'login' | 'signup' | 'forgot'
-  const [fullName, setFullName] = useState('');
+  const [firstName, setFirstName] = useState('');
+  const [middleName, setMiddleName] = useState('');
+  const [lastName, setLastName] = useState('');
+  const [phoneNumber, setPhoneNumber] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState('');
@@ -142,14 +152,23 @@ export default function App() {
   const [oobSuccess, setOobSuccess] = useState('');
   const [oobLoading, setOobLoading] = useState(false);
 
-  // Logged-In Change / Reset Password Modal State
-  const [isResetPwdModalOpen, setIsResetPwdModalOpen] = useState(false);
-  const [currentPwd, setCurrentPwd] = useState('');
-  const [newPwd, setNewPwd] = useState('');
-  const [confirmNewPwd, setConfirmNewPwd] = useState('');
-  const [resetModalError, setResetModalError] = useState('');
-  const [resetModalSuccess, setResetModalSuccess] = useState('');
-  const [isUpdatingPwd, setIsUpdatingPwd] = useState(false);
+  // Profile Modal State (Logged-In Users & Admins)
+  const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
+  const [isProfileUnlocked, setIsProfileUnlocked] = useState(false);
+  const [profileGatePassword, setProfileGatePassword] = useState('');
+  const [profileGateError, setProfileGateError] = useState('');
+  const [isVerifyingProfilePwd, setIsVerifyingProfilePwd] = useState(false);
+
+  const [profileFirstName, setProfileFirstName] = useState('');
+  const [profileMiddleName, setProfileMiddleName] = useState('');
+  const [profileLastName, setProfileLastName] = useState('');
+  const [profilePhone, setProfilePhone] = useState('');
+  const [profileFieldErrors, setProfileFieldErrors] = useState({});
+  const [profileModalError, setProfileModalError] = useState('');
+  const [profileModalSuccess, setProfileModalSuccess] = useState('');
+  const [isSavingProfile, setIsSavingProfile] = useState(false);
+  const [isSendingResetFromProfile, setIsSendingResetFromProfile] =
+    useState(false);
 
   // Verification & User Profile / Role State
   const [verificationMessage, setVerificationMessage] = useState('');
@@ -247,10 +266,6 @@ export default function App() {
     () => validateStrongPassword(password),
     [password]
   );
-  const modalPasswordChecks = useMemo(
-    () => validateStrongPassword(newPwd),
-    [newPwd]
-  );
   const oobPasswordChecks = useMemo(
     () => validateStrongPassword(oobNewPassword),
     [oobNewPassword]
@@ -315,7 +330,10 @@ export default function App() {
 
     const forceExpireLogout = () => {
       localStorage.removeItem(storageKey);
-      setFullName('');
+      setFirstName('');
+      setMiddleName('');
+      setLastName('');
+      setPhoneNumber('');
       setEmail('');
       setPassword('');
       setAuthMode('login');
@@ -359,12 +377,20 @@ export default function App() {
           setUserProfile({ id: snap.id, ...snap.data() });
           setProfileLoading(false);
         } else {
+          const fallbackName =
+            user.displayName ||
+            (isPrimaryAdmin
+              ? 'Mandir Admin'
+              : user.email?.split('@')[0] || 'User');
+          const nameParts = fallbackName.trim().split(/\s+/);
           const initialProfile = {
-            name:
-              user.displayName ||
-              (isPrimaryAdmin
-                ? 'Mandir Admin'
-                : user.email?.split('@')[0] || 'User'),
+            firstName: nameParts[0] || '',
+            middleName:
+              nameParts.length > 2 ? nameParts.slice(1, -1).join(' ') : '',
+            lastName:
+              nameParts.length > 1 ? nameParts[nameParts.length - 1] : '',
+            phone: '',
+            name: fallbackName,
             email: user.email || '',
             role: isPrimaryAdmin ? 'admin' : 'user',
             status: isPrimaryAdmin ? 'approved' : 'unrequested',
@@ -473,6 +499,35 @@ export default function App() {
     [allUsers]
   );
 
+  // Email -> Full Name (First + Middle + Last) lookup map
+  const userNameByEmail = useMemo(() => {
+    const map = new Map();
+    const registerUser = (u) => {
+      const key = (u?.email || '').trim().toLowerCase();
+      if (!key) return;
+      const full =
+        formatFullName(u.firstName, u.middleName, u.lastName) ||
+        (u.name || '').trim();
+      if (full) {
+        map.set(key, full);
+      }
+    };
+
+    allUsers.forEach(registerUser);
+    if (userProfile) registerUser(userProfile);
+    return map;
+  }, [allUsers, userProfile]);
+
+  const formatUserWithEmail = (rawEmail) => {
+    const cleanEmail = (rawEmail || '').trim();
+    if (!cleanEmail) return 'Admin';
+    const key = cleanEmail.toLowerCase();
+    const resolvedName =
+      userNameByEmail.get(key) ||
+      (ADMIN_EMAILS.includes(key) ? 'Admin' : cleanEmail.split('@')[0]);
+    return `${resolvedName} (${cleanEmail})`;
+  };
+
   // Set of soft-deleted or renamed-away category names (lowercase)
   const deletedCategorySet = useMemo(() => {
     const set = new Set();
@@ -551,7 +606,10 @@ export default function App() {
     setResetSuccessMessage('');
     setVerificationMessage('');
 
-    const trimmedName = fullName.trim();
+    const trimmedFirst = firstName.trim();
+    const trimmedMiddle = middleName.trim();
+    const trimmedLast = lastName.trim();
+    const trimmedPhone = phoneNumber.trim();
     const trimmedEmail = email.trim();
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     const errors = {};
@@ -649,17 +707,25 @@ export default function App() {
     }
 
     // authMode === 'signup'
-    if (!trimmedName) errors.fullName = true;
+    if (!trimmedFirst) errors.firstName = true;
+    if (!trimmedLast) errors.lastName = true;
     if (!trimmedEmail) errors.email = true;
     if (!password) errors.password = true;
 
     if (Object.keys(errors).length > 0) {
       setFieldErrors(errors);
       const missing = [];
-      if (errors.fullName) missing.push('Full Name');
+      if (errors.firstName) missing.push('First Name');
+      if (errors.lastName) missing.push('Last Name');
       if (errors.email) missing.push('Email Address');
       if (errors.password) missing.push('Password');
       setAuthError(`Please enter ${missing.join(', ')}.`);
+      return;
+    }
+
+    if (trimmedPhone && trimmedPhone.replace(/\D/g, '').length < 7) {
+      setFieldErrors({ phoneNumber: true });
+      setAuthError('Please enter a valid phone number.');
       return;
     }
 
@@ -677,6 +743,12 @@ export default function App() {
       return;
     }
 
+    const combinedName = formatFullName(
+      trimmedFirst,
+      trimmedMiddle,
+      trimmedLast
+    );
+
     setAuthSubmitting(true);
     try {
       const cred = await createUserWithEmailAndPassword(
@@ -688,9 +760,13 @@ export default function App() {
         `${SESSION_KEY_PREFIX}${cred.user.uid}`,
         String(Date.now())
       );
-      await updateProfile(cred.user, { displayName: trimmedName });
+      await updateProfile(cred.user, { displayName: combinedName });
       await setDoc(doc(db, 'users', cred.user.uid), {
-        name: trimmedName,
+        firstName: trimmedFirst,
+        middleName: trimmedMiddle,
+        lastName: trimmedLast,
+        phone: trimmedPhone,
+        name: combinedName,
         email: trimmedEmail,
         role: 'user',
         status: 'unrequested',
@@ -764,84 +840,154 @@ export default function App() {
     }
   };
 
-  // Logged-In User Password Reset / Update Modal
-  const openResetPwdModal = () => {
-    setCurrentPwd('');
-    setNewPwd('');
-    setConfirmNewPwd('');
-    setResetModalError('');
-    setResetModalSuccess('');
-    setIsResetPwdModalOpen(true);
+  // Open Profile Modal (Requires password verification first for non-admin users)
+  const openProfileModal = () => {
+    const existingName =
+      userProfile?.name ||
+      user?.displayName ||
+      (isPrimaryAdmin ? 'Mandir Admin' : '');
+    const parts = existingName.trim().split(/\s+/).filter(Boolean);
+
+    setProfileFirstName(userProfile?.firstName ?? parts[0] ?? '');
+    setProfileMiddleName(
+      userProfile?.middleName ??
+        (parts.length > 2 ? parts.slice(1, -1).join(' ') : '')
+    );
+    setProfileLastName(
+      userProfile?.lastName ?? (parts.length > 1 ? parts[parts.length - 1] : '')
+    );
+    setProfilePhone(userProfile?.phone ?? '');
+    setProfileFieldErrors({});
+    setProfileModalError('');
+    setProfileModalSuccess('');
+    setProfileGatePassword('');
+    setProfileGateError('');
+    setIsProfileUnlocked(isAdmin);
+    setIsProfileModalOpen(true);
   };
 
-  const handleLoggedInPasswordUpdate = async (e) => {
+  // Verify Password Before Allowing Non-Admin User to View/Edit Profile
+  const handleVerifyProfilePassword = async (e) => {
     e.preventDefault();
-    setResetModalError('');
-    setResetModalSuccess('');
+    if (!user?.email || isVerifyingProfilePwd) return;
 
-    if (!currentPwd || !newPwd || !confirmNewPwd) {
-      setResetModalError('Please fill in all password fields.');
+    setProfileGateError('');
+    if (!profileGatePassword) {
+      setProfileGateError('Please enter your password to continue.');
       return;
     }
 
-    if (!isPasswordValid(modalPasswordChecks)) {
-      setResetModalError(
-        'New password must be at least 6 characters and include an uppercase letter, a lowercase letter, a number, and a special character.'
-      );
-      return;
-    }
-
-    if (newPwd !== confirmNewPwd) {
-      setResetModalError('New password and confirm password do not match.');
-      return;
-    }
-
-    if (currentPwd === newPwd) {
-      setResetModalError(
-        'New password must be different from your current password.'
-      );
-      return;
-    }
-
-    setIsUpdatingPwd(true);
+    setIsVerifyingProfilePwd(true);
     try {
-      const credential = EmailAuthProvider.credential(user.email, currentPwd);
+      const credential = EmailAuthProvider.credential(
+        user.email,
+        profileGatePassword
+      );
       await reauthenticateWithCredential(user, credential);
-      await updatePassword(user, newPwd);
-      setResetModalSuccess('Password updated successfully!');
-      setCurrentPwd('');
-      setNewPwd('');
-      setConfirmNewPwd('');
+      setProfileGatePassword('');
+      setIsProfileUnlocked(true);
     } catch (err) {
       if (
         err.code === 'auth/wrong-password' ||
         err.code === 'auth/invalid-credential'
       ) {
-        setResetModalError('Current password is incorrect.');
+        setProfileGateError('Incorrect password. Please try again.');
+      } else if (err.code === 'auth/too-many-requests') {
+        setProfileGateError(
+          'Too many failed attempts. Please wait a few minutes and try again.'
+        );
       } else {
-        setResetModalError(
-          err.message || 'Unable to update password. Please try again.'
+        setProfileGateError(
+          err.message || 'Unable to verify password. Please try again.'
         );
       }
     } finally {
-      setIsUpdatingPwd(false);
+      setIsVerifyingProfilePwd(false);
     }
   };
 
-  const handleSendResetEmailFromModal = async () => {
-    if (!user?.email) return;
-    setResetModalError('');
-    setResetModalSuccess('');
-    setIsUpdatingPwd(true);
+  // Save Updated Profile Fields (First Name, Middle Name, Last Name, Phone Number)
+  const handleSaveProfile = async (e) => {
+    e.preventDefault();
+    if (!user || isSavingProfile) return;
+
+    setProfileFieldErrors({});
+    setProfileModalError('');
+    setProfileModalSuccess('');
+
+    const trimmedFirst = profileFirstName.trim();
+    const trimmedMiddle = profileMiddleName.trim();
+    const trimmedLast = profileLastName.trim();
+    const trimmedPhone = profilePhone.trim();
+
+    const errors = {};
+    if (!trimmedFirst) errors.firstName = true;
+    if (!trimmedLast) errors.lastName = true;
+
+    if (Object.keys(errors).length > 0) {
+      setProfileFieldErrors(errors);
+      const missing = [];
+      if (errors.firstName) missing.push('First Name');
+      if (errors.lastName) missing.push('Last Name');
+      setProfileModalError(`Please enter ${missing.join(' and ')}.`);
+      return;
+    }
+
+    if (trimmedPhone && trimmedPhone.replace(/\D/g, '').length < 7) {
+      setProfileFieldErrors({ phoneNumber: true });
+      setProfileModalError('Please enter a valid phone number.');
+      return;
+    }
+
+    const combinedName = formatFullName(
+      trimmedFirst,
+      trimmedMiddle,
+      trimmedLast
+    );
+
+    setIsSavingProfile(true);
+    try {
+      await updateProfile(user, { displayName: combinedName });
+      await setDoc(
+        doc(db, 'users', user.uid),
+        {
+          firstName: trimmedFirst,
+          middleName: trimmedMiddle,
+          lastName: trimmedLast,
+          phone: trimmedPhone,
+          name: combinedName,
+          email: user.email || '',
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+      setProfileModalSuccess('Profile updated successfully!');
+    } catch (err) {
+      setProfileModalError(
+        err.message || 'Failed to update profile. Please try again.'
+      );
+    } finally {
+      setIsSavingProfile(false);
+    }
+  };
+
+  // Send Password Reset Link from Profile Modal
+  const handleSendResetLinkFromProfile = async () => {
+    if (!user?.email || isSendingResetFromProfile) return;
+    setProfileModalError('');
+    setProfileModalSuccess('');
+    setIsSendingResetFromProfile(true);
     try {
       await sendPasswordResetEmail(auth, user.email);
-      setResetModalSuccess(
-        `A password reset link has been sent to ${user.email}.`
+      setProfileModalSuccess(
+        `Password reset link sent to ${user.email}. Please check your inbox (and Spam/Junk folder) to set a new password.`
       );
     } catch (err) {
-      setResetModalError(err.message || 'Failed to send reset link.');
+      setProfileModalError(
+        err.message || 'Unable to send password reset link. Please try again.'
+      );
     } finally {
-      setIsUpdatingPwd(false);
+      setIsSendingResetFromProfile(false);
     }
   };
 
@@ -906,7 +1052,10 @@ export default function App() {
     if (user?.uid) {
       localStorage.removeItem(`${SESSION_KEY_PREFIX}${user.uid}`);
     }
-    setFullName('');
+    setFirstName('');
+    setMiddleName('');
+    setLastName('');
+    setPhoneNumber('');
     setEmail('');
     setPassword('');
     setAuthMode('login');
@@ -956,7 +1105,7 @@ export default function App() {
     setIsDownloadModalOpen(true);
   };
 
-  // Download Filtered Recent Activity as an Excel (.xls) File
+  // Download Filtered Recent Activity as an Excel (.xls) File with Name + Email Columns
   const handleDownloadActivityExcel = async (e) => {
     e.preventDefault();
     setDownloadError('');
@@ -1003,7 +1152,16 @@ export default function App() {
       const xmlRows = matchingLogs
         .map((log) => {
           const { fullWhatUpdated } = formatActivityAction(log);
-          const whoUpdated = log.updatedBy || 'Admin';
+          const rawEmail = (log.updatedBy || '').trim();
+          const emailKey = rawEmail.toLowerCase();
+          const resolvedName =
+            userNameByEmail.get(emailKey) ||
+            (ADMIN_EMAILS.includes(emailKey)
+              ? 'Admin'
+              : rawEmail
+              ? rawEmail.split('@')[0]
+              : 'Admin');
+
           const whenUpdated = log.timestamp?.toDate
             ? log.timestamp.toDate().toLocaleString('en-IN', {
                 day: '2-digit',
@@ -1018,7 +1176,10 @@ export default function App() {
           return `
             <Row>
               <Cell><Data ss:Type="String">${escapeXml(
-                whoUpdated
+                resolvedName
+              )}</Data></Cell>
+              <Cell><Data ss:Type="String">${escapeXml(
+                rawEmail || '—'
               )}</Data></Cell>
               <Cell><Data ss:Type="String">${escapeXml(
                 fullWhatUpdated
@@ -1044,11 +1205,13 @@ export default function App() {
  </Styles>
  <Worksheet ss:Name="Recent Activity">
   <Table>
-   <Column ss:Width="200"/>
+   <Column ss:Width="180"/>
+   <Column ss:Width="220"/>
    <Column ss:Width="380"/>
    <Column ss:Width="160"/>
    <Row>
     <Cell ss:StyleID="Header"><Data ss:Type="String">Updated By</Data></Cell>
+    <Cell ss:StyleID="Header"><Data ss:Type="String">Email</Data></Cell>
     <Cell ss:StyleID="Header"><Data ss:Type="String">Details</Data></Cell>
     <Cell ss:StyleID="Header"><Data ss:Type="String">Updated On</Data></Cell>
    </Row>${xmlRows}
@@ -2168,7 +2331,10 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setAuthMode('login');
-                  setFullName('');
+                  setFirstName('');
+                  setMiddleName('');
+                  setLastName('');
+                  setPhoneNumber('');
                   setEmail('');
                   setPassword('');
                   setAuthError('');
@@ -2187,7 +2353,10 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setAuthMode('signup');
-                  setFullName('');
+                  setFirstName('');
+                  setMiddleName('');
+                  setLastName('');
+                  setPhoneNumber('');
                   setEmail('');
                   setPassword('');
                   setAuthError('');
@@ -2225,27 +2394,107 @@ export default function App() {
             )}
 
             {authMode === 'signup' && (
-              <div>
-                <label className="block text-sm font-semibold text-peacock mb-1">
-                  Full Name *
-                </label>
-                <input
-                  type="text"
-                  name="hkm_full_name"
-                  autoComplete="off"
-                  value={fullName}
-                  onChange={(e) => {
-                    setFullName(e.target.value);
-                    if (fieldErrors.fullName) {
-                      setFieldErrors((prev) => ({ ...prev, fullName: false }));
-                    }
-                  }}
-                  className={`w-full px-3.5 py-2.5 rounded-lg border bg-white focus:outline-none focus:border-saffron ${
-                    fieldErrors.fullName ? 'border-red-400' : 'border-stone-300'
-                  }`}
-                  placeholder="Enter your full name"
-                />
-              </div>
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-sm font-semibold text-peacock mb-1">
+                      First Name *
+                    </label>
+                    <input
+                      type="text"
+                      name="hkm_first_name"
+                      autoComplete="off"
+                      value={firstName}
+                      onChange={(e) => {
+                        setFirstName(e.target.value);
+                        if (fieldErrors.firstName) {
+                          setFieldErrors((prev) => ({
+                            ...prev,
+                            firstName: false,
+                          }));
+                        }
+                      }}
+                      className={`w-full px-3.5 py-2.5 rounded-lg border bg-white focus:outline-none focus:border-saffron ${
+                        fieldErrors.firstName
+                          ? 'border-red-400'
+                          : 'border-stone-300'
+                      }`}
+                      placeholder="First name"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-sm font-semibold text-peacock mb-1">
+                      Middle Name
+                    </label>
+                    <input
+                      type="text"
+                      name="hkm_middle_name"
+                      autoComplete="off"
+                      value={middleName}
+                      onChange={(e) => setMiddleName(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-lg border border-stone-300 bg-white focus:outline-none focus:border-saffron"
+                      placeholder="Middle name (optional)"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-sm font-semibold text-peacock mb-1">
+                      Last Name *
+                    </label>
+                    <input
+                      type="text"
+                      name="hkm_last_name"
+                      autoComplete="off"
+                      value={lastName}
+                      onChange={(e) => {
+                        setLastName(e.target.value);
+                        if (fieldErrors.lastName) {
+                          setFieldErrors((prev) => ({
+                            ...prev,
+                            lastName: false,
+                          }));
+                        }
+                      }}
+                      className={`w-full px-3.5 py-2.5 rounded-lg border bg-white focus:outline-none focus:border-saffron ${
+                        fieldErrors.lastName
+                          ? 'border-red-400'
+                          : 'border-stone-300'
+                      }`}
+                      placeholder="Last name"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-sm font-semibold text-peacock mb-1">
+                      Phone Number
+                    </label>
+                    <input
+                      type="tel"
+                      name="hkm_phone_number"
+                      autoComplete="off"
+                      value={phoneNumber}
+                      onChange={(e) => {
+                        setPhoneNumber(e.target.value);
+                        if (fieldErrors.phoneNumber) {
+                          setFieldErrors((prev) => ({
+                            ...prev,
+                            phoneNumber: false,
+                          }));
+                        }
+                      }}
+                      className={`w-full px-3.5 py-2.5 rounded-lg border bg-white focus:outline-none focus:border-saffron ${
+                        fieldErrors.phoneNumber
+                          ? 'border-red-400'
+                          : 'border-stone-300'
+                      }`}
+                      placeholder="e.g. +91 9876543210"
+                    />
+                  </div>
+                </div>
+              </>
             )}
 
             <div>
@@ -2566,6 +2815,13 @@ export default function App() {
   const availableSubCategories =
     subCategoriesByCategory[formData.category] || [];
 
+  const displayGreetingName = isAdmin
+    ? userProfile?.firstName || 'Admin'
+    : userProfile?.name ||
+      user?.displayName ||
+      user?.email?.split('@')[0] ||
+      'Devotee';
+
   // SCREEN 4: APPROVED DASHBOARD (ADMIN vs NORMAL USER)
   return (
     <div className="min-h-screen bg-cream pb-16 text-left">
@@ -2594,26 +2850,21 @@ export default function App() {
               <p className="m-0 text-sm lg:text-base font-medium text-stone-100 tracking-wide whitespace-nowrap">
                 Hare Krishna,{' '}
                 <span className="font-bold text-gold">
-                  {isAdmin
-                    ? 'Admin'
-                    : userProfile?.name ||
-                      user?.displayName ||
-                      user?.email?.split('@')[0] ||
-                      'Devotee'}
+                  {displayGreetingName}
                 </span>
               </p>
             </div>
 
-            {/* Right: Account Actions (Reset Password & Sign Out) */}
+            {/* Right: Account Actions (Profile & Sign Out) */}
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={openResetPwdModal}
+                onClick={openProfileModal}
                 className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-lg bg-white/10 hover:bg-white/20 border border-white/15 text-stone-200 hover:text-white text-xs sm:text-sm font-medium whitespace-nowrap transition cursor-pointer"
-                title="Reset Password"
+                title="Profile"
               >
-                <KeyRound className="w-4 h-4 text-gold shrink-0" />
-                <span className="hidden sm:inline">Reset Password</span>
+                <UserCircle className="w-4 h-4 text-gold shrink-0" />
+                <span className="hidden sm:inline">Profile</span>
               </button>
 
               <button
@@ -2631,14 +2882,7 @@ export default function App() {
           <div className="md:hidden text-center border-t border-white/10 pt-2">
             <p className="m-0 text-sm font-medium text-stone-100 tracking-wide">
               Hare Krishna,{' '}
-              <span className="font-bold text-gold">
-                {isAdmin
-                  ? 'Admin'
-                  : userProfile?.name ||
-                    user?.displayName ||
-                    user?.email?.split('@')[0] ||
-                    'Devotee'}
-              </span>
+              <span className="font-bold text-gold">{displayGreetingName}</span>
             </p>
           </div>
 
@@ -3067,7 +3311,7 @@ export default function App() {
                             {log.itemName}
                           </p>
                           <p className="text-xs text-stone-500 mt-0.5">
-                            {actionText} by {log.updatedBy}
+                            {actionText} by {formatUserWithEmail(log.updatedBy)}
                           </p>
                         </div>
                         <div className="text-right shrink-0">
@@ -3103,170 +3347,238 @@ export default function App() {
         )}
       </main>
 
-      {/* RESET / CHANGE PASSWORD MODAL (LOGGED-IN USERS & ADMINS) */}
-      {isResetPwdModalOpen && (
+      {/* PROFILE MODAL (PASSWORD-GATED FOR NON-ADMINS) */}
+      {isProfileModalOpen && (
         <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
           <div className="bg-cream border-2 border-gold rounded-2xl w-full max-w-md shadow-2xl overflow-hidden text-left">
             <div className="bg-peacock text-white px-5 py-3.5 flex items-center justify-between">
-              <h2 className="font-bold text-base text-white">Reset Password</h2>
+              <div className="flex items-center gap-2">
+                {isProfileUnlocked ? (
+                  <UserCircle className="w-5 h-5 text-gold" />
+                ) : (
+                  <Lock className="w-5 h-5 text-gold" />
+                )}
+                <h2 className="font-bold text-base text-white">
+                  {isProfileUnlocked ? 'My Profile' : 'Verify Password'}
+                </h2>
+              </div>
               <button
                 type="button"
-                onClick={() => setIsResetPwdModalOpen(false)}
+                onClick={() => setIsProfileModalOpen(false)}
                 className="text-stone-300 hover:text-white cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            {resetModalSuccess ? (
-              <div className="p-5 space-y-4">
-                <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-800 text-sm leading-relaxed flex items-center gap-2.5">
-                  <Check className="w-4 h-4 text-emerald-600 shrink-0" />
-                  <span>{resetModalSuccess}</span>
-                </div>
-
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    onClick={() => setIsResetPwdModalOpen(false)}
-                    className="px-4 py-2 rounded-lg bg-saffron hover:bg-saffronDark text-white text-xs font-semibold shadow cursor-pointer"
-                  >
-                    Done
-                  </button>
-                </div>
-              </div>
-            ) : (
+            {!isProfileUnlocked ? (
               <form
-                onSubmit={handleLoggedInPasswordUpdate}
+                onSubmit={handleVerifyProfilePassword}
                 autoComplete="off"
                 noValidate
-                className="p-5 space-y-3.5"
+                className="p-5 space-y-4"
               >
-                {resetModalError && (
+                <p className="text-xs sm:text-sm text-stone-600 leading-relaxed">
+                  For your security, please enter your account password to view
+                  or edit your profile details.
+                </p>
+
+                {profileGateError && (
                   <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs">
-                    {resetModalError}
+                    {profileGateError}
                   </div>
                 )}
 
                 <div>
                   <label className="block text-xs font-bold text-peacock uppercase mb-1">
-                    Current Password *
+                    Password *
                   </label>
                   <input
                     type="password"
                     autoComplete="current-password"
-                    value={currentPwd}
-                    onChange={(e) => setCurrentPwd(e.target.value)}
-                    placeholder="Enter current password"
+                    autoFocus
+                    value={profileGatePassword}
+                    onChange={(e) => {
+                      setProfileGatePassword(e.target.value);
+                      if (profileGateError) setProfileGateError('');
+                    }}
+                    placeholder="Enter your password"
                     className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-sm focus:outline-none focus:border-saffron"
                   />
                 </div>
 
-                <div>
-                  <label className="block text-xs font-bold text-peacock uppercase mb-1">
-                    New Password *
-                  </label>
-                  <input
-                    type="password"
-                    autoComplete="new-password"
-                    value={newPwd}
-                    onChange={(e) => setNewPwd(e.target.value)}
-                    placeholder="Create strong new password"
-                    className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-sm focus:outline-none focus:border-saffron"
-                  />
+                <div className="pt-1 flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsProfileModalOpen(false)}
+                    className="px-3.5 py-2 rounded-lg border border-stone-300 text-xs font-medium text-stone-600 hover:bg-stone-100 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isVerifyingProfilePwd}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-saffron hover:bg-saffronDark disabled:opacity-60 text-white text-xs font-semibold shadow cursor-pointer"
+                  >
+                    <Lock className="w-3.5 h-3.5" />
+                    {isVerifyingProfilePwd ? 'Verifying...' : 'Continue'}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <form
+                onSubmit={handleSaveProfile}
+                autoComplete="off"
+                noValidate
+                className="p-5 space-y-3.5"
+              >
+                {profileModalError && (
+                  <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs">
+                    {profileModalError}
+                  </div>
+                )}
 
-                  <div className="mt-2 grid grid-cols-2 gap-1 text-[11px]">
-                    <span
-                      className={
-                        modalPasswordChecks.minLength
-                          ? 'text-emerald-700 font-semibold'
-                          : 'text-stone-500'
-                      }
-                    >
-                      {modalPasswordChecks.minLength ? '✓' : '•'} Min. 6
-                      characters
-                    </span>
-                    <span
-                      className={
-                        modalPasswordChecks.uppercase
-                          ? 'text-emerald-700 font-semibold'
-                          : 'text-stone-500'
-                      }
-                    >
-                      {modalPasswordChecks.uppercase ? '✓' : '•'} 1 uppercase
-                      letter
-                    </span>
-                    <span
-                      className={
-                        modalPasswordChecks.lowercase
-                          ? 'text-emerald-700 font-semibold'
-                          : 'text-stone-500'
-                      }
-                    >
-                      {modalPasswordChecks.lowercase ? '✓' : '•'} 1 lowercase
-                      letter
-                    </span>
-                    <span
-                      className={
-                        modalPasswordChecks.number
-                          ? 'text-emerald-700 font-semibold'
-                          : 'text-stone-500'
-                      }
-                    >
-                      {modalPasswordChecks.number ? '✓' : '•'} 1 number
-                    </span>
-                    <span
-                      className={
-                        modalPasswordChecks.special
-                          ? 'text-emerald-700 font-semibold'
-                          : 'text-stone-500'
-                      }
-                    >
-                      {modalPasswordChecks.special ? '✓' : '•'} 1 special
-                      character
-                    </span>
+                {profileModalSuccess && (
+                  <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-300 text-emerald-800 text-xs leading-relaxed flex items-center gap-2">
+                    <Check className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>{profileModalSuccess}</span>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold text-peacock uppercase mb-1">
+                      First Name *
+                    </label>
+                    <input
+                      type="text"
+                      value={profileFirstName}
+                      onChange={(e) => {
+                        setProfileFirstName(e.target.value);
+                        if (profileFieldErrors.firstName) {
+                          setProfileFieldErrors((prev) => ({
+                            ...prev,
+                            firstName: false,
+                          }));
+                        }
+                      }}
+                      placeholder="First name"
+                      className={`w-full px-3 py-2 rounded-lg border bg-white text-sm focus:outline-none focus:border-saffron ${
+                        profileFieldErrors.firstName
+                          ? 'border-red-400'
+                          : 'border-stone-300'
+                      }`}
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-peacock uppercase mb-1">
+                      Middle Name
+                    </label>
+                    <input
+                      type="text"
+                      value={profileMiddleName}
+                      onChange={(e) => setProfileMiddleName(e.target.value)}
+                      placeholder="Middle name (optional)"
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-sm focus:outline-none focus:border-saffron"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold text-peacock uppercase mb-1">
+                      Last Name *
+                    </label>
+                    <input
+                      type="text"
+                      value={profileLastName}
+                      onChange={(e) => {
+                        setProfileLastName(e.target.value);
+                        if (profileFieldErrors.lastName) {
+                          setProfileFieldErrors((prev) => ({
+                            ...prev,
+                            lastName: false,
+                          }));
+                        }
+                      }}
+                      placeholder="Last name"
+                      className={`w-full px-3 py-2 rounded-lg border bg-white text-sm focus:outline-none focus:border-saffron ${
+                        profileFieldErrors.lastName
+                          ? 'border-red-400'
+                          : 'border-stone-300'
+                      }`}
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-peacock uppercase mb-1">
+                      Phone Number
+                    </label>
+                    <input
+                      type="tel"
+                      value={profilePhone}
+                      onChange={(e) => {
+                        setProfilePhone(e.target.value);
+                        if (profileFieldErrors.phoneNumber) {
+                          setProfileFieldErrors((prev) => ({
+                            ...prev,
+                            phoneNumber: false,
+                          }));
+                        }
+                      }}
+                      placeholder="e.g. +91 9876543210"
+                      className={`w-full px-3 py-2 rounded-lg border bg-white text-sm focus:outline-none focus:border-saffron ${
+                        profileFieldErrors.phoneNumber
+                          ? 'border-red-400'
+                          : 'border-stone-300'
+                      }`}
+                    />
                   </div>
                 </div>
 
                 <div>
                   <label className="block text-xs font-bold text-peacock uppercase mb-1">
-                    Confirm New Password *
+                    Email Address
                   </label>
                   <input
-                    type="password"
-                    autoComplete="new-password"
-                    value={confirmNewPwd}
-                    onChange={(e) => setConfirmNewPwd(e.target.value)}
-                    placeholder="Re-enter new password"
-                    className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-sm focus:outline-none focus:border-saffron"
+                    type="email"
+                    readOnly
+                    value={user?.email || ''}
+                    className="w-full px-3 py-2 rounded-lg border border-stone-200 bg-stone-100 text-stone-600 text-sm cursor-not-allowed focus:outline-none"
                   />
                 </div>
 
-                <div className="pt-1 flex items-center justify-between gap-2 border-t border-stone-200">
+                <div className="pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-stone-200">
                   <button
                     type="button"
-                    disabled={isUpdatingPwd}
-                    onClick={handleSendResetEmailFromModal}
-                    className="text-xs font-semibold text-peacock hover:text-saffron transition cursor-pointer"
+                    disabled={isSendingResetFromProfile || isSavingProfile}
+                    onClick={handleSendResetLinkFromProfile}
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-saffron hover:text-saffronDark disabled:opacity-60 transition cursor-pointer"
                   >
-                    Send reset link to email instead
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>
+                      {isSendingResetFromProfile
+                        ? 'Sending reset link...'
+                        : 'Reset Password'}
+                    </span>
                   </button>
 
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => setIsResetPwdModalOpen(false)}
+                      onClick={() => setIsProfileModalOpen(false)}
                       className="px-3.5 py-2 rounded-lg border border-stone-300 text-xs font-medium text-stone-600 hover:bg-stone-100 cursor-pointer"
                     >
                       Close
                     </button>
                     <button
                       type="submit"
-                      disabled={isUpdatingPwd}
+                      disabled={isSavingProfile}
                       className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-saffron hover:bg-saffronDark disabled:opacity-60 text-white text-xs font-semibold shadow cursor-pointer"
                     >
                       <Check className="w-3.5 h-3.5" />
-                      {isUpdatingPwd ? 'Updating...' : 'Update Password'}
+                      {isSavingProfile ? 'Saving...' : 'Save Profile'}
                     </button>
                   </div>
                 </div>
@@ -3320,6 +3632,7 @@ export default function App() {
                           </p>
                           <p className="text-xs text-stone-500 truncate">
                             {u.email}
+                            {u.phone ? ` • ${u.phone}` : ''}
                           </p>
                           <div className="mt-2 flex items-center gap-1.5 text-xs">
                             <span className="text-stone-500 font-medium">
