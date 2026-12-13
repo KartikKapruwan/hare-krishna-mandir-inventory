@@ -177,6 +177,8 @@ export default function App() {
   const [profileLoading, setProfileLoading] = useState(true);
   const [allUsers, setAllUsers] = useState([]);
   const [isUsersModalOpen, setIsUsersModalOpen] = useState(false);
+  const [isGrantAllConfirmOpen, setIsGrantAllConfirmOpen] = useState(false);
+  const [isGrantingAll, setIsGrantingAll] = useState(false);
 
   // Inventory, Categories & Logs State
   const [items, setItems] = useState([]);
@@ -1046,6 +1048,27 @@ export default function App() {
       reviewedBy: user.email,
       reviewedAt: serverTimestamp(),
     });
+  };
+
+  // Admin approves all currently pending users (excluding declined/rejected users)
+  const handleGrantAccessToAllPending = async () => {
+    if (!user || isGrantingAll || pendingUsers.length === 0) return;
+
+    setIsGrantingAll(true);
+    try {
+      const batch = writeBatch(db);
+      pendingUsers.forEach((targetUser) => {
+        batch.update(doc(db, 'users', targetUser.id), {
+          status: 'approved',
+          reviewedBy: user.email,
+          reviewedAt: serverTimestamp(),
+        });
+      });
+      await batch.commit();
+      setIsGrantAllConfirmOpen(false);
+    } finally {
+      setIsGrantingAll(false);
+    }
   };
 
   const handleLogout = () => {
@@ -3615,6 +3638,23 @@ export default function App() {
                   </button>
                 </div>
 
+                {pendingUsers.length > 0 && (
+                  <div className="px-5 py-3 bg-sandalwood/80 border-b border-gold/40 flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-semibold text-peacock">
+                      {pendingUsers.length} pending{' '}
+                      {pendingUsers.length === 1 ? 'request' : 'requests'}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setIsGrantAllConfirmOpen(true)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-xs transition cursor-pointer"
+                    >
+                      <UserCheck className="w-3.5 h-3.5" />
+                      <span>Approve All Pending ({pendingUsers.length})</span>
+                    </button>
+                  </div>
+                )}
+
                 <div className="p-5 max-h-[75vh] overflow-y-auto space-y-3">
                   {visibleRequestUsers.length === 0 ? (
                     <p className="text-sm text-stone-500 text-center py-6">
@@ -3700,6 +3740,69 @@ export default function App() {
             </div>
           );
         })()}
+
+      {/* CONFIRM APPROVE ALL PENDING USERS MODAL (ADMIN ONLY) */}
+      {isAdmin && isGrantAllConfirmOpen && (
+        <div className="fixed inset-0 bg-black/60 z-[60] flex items-center justify-center p-4">
+          <div className="bg-cream border-2 border-gold rounded-2xl w-full max-w-md shadow-2xl overflow-hidden text-left">
+            <div className="bg-peacock text-white px-5 py-3.5 flex items-center justify-between">
+              <h2 className="font-bold text-base text-white">
+                Confirm Approve All Pending
+              </h2>
+              <button
+                type="button"
+                onClick={() => setIsGrantAllConfirmOpen(false)}
+                disabled={isGrantingAll}
+                className="text-stone-300 hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <p className="text-sm text-stone-700 leading-relaxed">
+                Are you sure you want to grant access to all{' '}
+                <span className="font-bold text-peacock">
+                  {pendingUsers.length} pending{' '}
+                  {pendingUsers.length === 1 ? 'user' : 'users'}
+                </span>
+                ?
+              </p>
+
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs leading-relaxed">
+                <p className="font-bold">Important Note:</p>
+                <p className="mt-1">
+                  Users whose access was previously declined will{' '}
+                  <span className="font-bold">not</span> be given access. To
+                  grant access to declined users, you must manually click{' '}
+                  <span className="font-semibold">Grant Access</span> next to
+                  their name.
+                </p>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={isGrantingAll}
+                  onClick={() => setIsGrantAllConfirmOpen(false)}
+                  className="px-4 py-2 rounded-lg border border-stone-300 text-sm font-medium text-stone-600 hover:bg-stone-100 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={isGrantingAll}
+                  onClick={handleGrantAccessToAllPending}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-sm font-semibold shadow cursor-pointer"
+                >
+                  <UserCheck className="w-4 h-4" />
+                  {isGrantingAll ? 'Granting...' : 'Confirm & Grant Access'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* EXPORT STOCK MODAL (EXCEL / PDF - ADMIN ONLY) */}
       {isAdmin && isExportStockModalOpen && (
