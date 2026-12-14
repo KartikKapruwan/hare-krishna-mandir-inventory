@@ -56,6 +56,8 @@ import {
   Clock,
   KeyRound,
   ArrowLeft,
+  SlidersHorizontal,
+  Info,
   X,
   Check,
 } from 'lucide-react';
@@ -189,6 +191,8 @@ export default function App() {
   // Filters
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('All');
+  const [selectedSubCategories, setSelectedSubCategories] = useState([]);
+  const [isSubCatFilterOpen, setIsSubCatFilterOpen] = useState(false);
   const [showLowStockOnly, setShowLowStockOnly] = useState(false);
 
   // Add / Edit Item Modal
@@ -226,8 +230,9 @@ export default function App() {
     { name: '', details: '', originalName: '' },
   ]);
 
-  // Custom Delete Confirmation Modals
+  // Custom Delete Confirmation & Info Modals
   const [categoryToDelete, setCategoryToDelete] = useState(null);
+  const [infoCategoryName, setInfoCategoryName] = useState(null);
   const [itemToDelete, setItemToDelete] = useState(null);
 
   // Download Activity Excel Modal State
@@ -599,6 +604,89 @@ export default function App() {
 
     return { categories: merged, subCategoriesByCategory: subMap };
   }, [customCategoryDocs, visibleItems, deletedCategorySet]);
+
+  // Available sub-categories (or languages for Books) for the Inventory Filter dropdown
+  const filterableSubCategories = useMemo(() => {
+    const getEffectiveSub = (item) =>
+      item.category === 'Books'
+        ? item.language && item.language !== 'N/A'
+          ? item.language
+          : ''
+        : (item.subCategory || '').trim();
+
+    if (selectedCategory === 'All') {
+      const allSubs = new Set();
+      Object.values(subCategoriesByCategory).forEach((list) => {
+        list.forEach((sc) => {
+          if (sc.name?.trim()) allSubs.add(sc.name.trim());
+        });
+      });
+      visibleItems.forEach((item) => {
+        const sub = getEffectiveSub(item);
+        if (sub) allSubs.add(sub);
+      });
+      return Array.from(allSubs);
+    }
+
+    if (selectedCategory === 'Books') {
+      const fromItems = visibleItems
+        .filter((i) => i.category === 'Books')
+        .map(getEffectiveSub)
+        .filter(Boolean);
+      return Array.from(
+        new Set([...LANGUAGES.filter((l) => l !== 'N/A'), ...fromItems])
+      );
+    }
+
+    const configured = (subCategoriesByCategory[selectedCategory] || [])
+      .map((sc) => sc.name?.trim())
+      .filter(Boolean);
+    const fromItems = visibleItems
+      .filter((i) => i.category === selectedCategory)
+      .map(getEffectiveSub)
+      .filter(Boolean);
+    return Array.from(new Set([...configured, ...fromItems]));
+  }, [selectedCategory, subCategoriesByCategory, visibleItems]);
+
+  // Filtered Items
+  const filteredItems = useMemo(() => {
+    return visibleItems.filter((item) => {
+      const matchesSearch =
+        item.name?.toLowerCase().includes(searchTerm.toLowerCase()) ||
+        item.author?.toLowerCase().includes(searchTerm.toLowerCase()) ||
+        item.subCategory?.toLowerCase().includes(searchTerm.toLowerCase()) ||
+        item.language?.toLowerCase().includes(searchTerm.toLowerCase());
+      const matchesCategory =
+        selectedCategory === 'All' || item.category === selectedCategory;
+      const effectiveSub =
+        item.category === 'Books'
+          ? item.language && item.language !== 'N/A'
+            ? item.language
+            : ''
+          : (item.subCategory || '').trim();
+      const matchesSubCategory =
+        selectedSubCategories.length === 0 ||
+        selectedSubCategories.some(
+          (sel) => sel.toLowerCase() === effectiveSub.toLowerCase()
+        );
+      const matchesLowStock =
+        !showLowStockOnly ||
+        Number(item.stock) <= Number(item.lowStockThreshold ?? 5);
+
+      return (
+        matchesSearch &&
+        matchesCategory &&
+        matchesSubCategory &&
+        matchesLowStock
+      );
+    });
+  }, [
+    visibleItems,
+    searchTerm,
+    selectedCategory,
+    selectedSubCategories,
+    showLowStockOnly,
+  ]);
 
   // Handle Sign In, Sign Up, or Password Reset with Mandatory Validation First
   const handleAuthSubmit = async (e) => {
@@ -1832,6 +1920,7 @@ export default function App() {
 
     if (selectedCategory === categoryName) {
       setSelectedCategory('All');
+      setSelectedSubCategories([]);
     }
 
     await addDoc(collection(db, 'stockLogs'), {
@@ -1866,24 +1955,6 @@ export default function App() {
 
     return { categoryStats, lowStockCount };
   }, [visibleItems, categories]);
-
-  // Filtered Items
-  const filteredItems = useMemo(() => {
-    return visibleItems.filter((item) => {
-      const matchesSearch =
-        item.name?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        item.author?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        item.subCategory?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        item.language?.toLowerCase().includes(searchTerm.toLowerCase());
-      const matchesCategory =
-        selectedCategory === 'All' || item.category === selectedCategory;
-      const matchesLowStock =
-        !showLowStockOnly ||
-        Number(item.stock) <= Number(item.lowStockThreshold ?? 5);
-
-      return matchesSearch && matchesCategory && matchesLowStock;
-    });
-  }, [visibleItems, searchTerm, selectedCategory, showLowStockOnly]);
 
   // Open Modal for New or Edit Item
   const openModal = (item = null) => {
@@ -1926,6 +1997,39 @@ export default function App() {
     if (isSavingItem) return;
     setItemModalError('');
 
+    const hasSubCategories = availableSubCategories.length > 0;
+    const missingFields = [];
+
+    if (!formData.category) missingFields.push('Category');
+    if (formData.category === 'Books') {
+      if (!formData.language) missingFields.push('Language');
+    } else if (hasSubCategories && !formData.subCategory) {
+      missingFields.push('Sub-Category');
+    }
+    if (!formData.name.trim()) missingFields.push('Item Name');
+    if (formData.category === 'Books' && !formData.author.trim()) {
+      missingFields.push('Author');
+    }
+    if (formData.stock === '' || Number(formData.stock) < 0) {
+      missingFields.push('Stock Qty');
+    }
+    if (formData.price === '' || Number(formData.price) < 0) {
+      missingFields.push('Price');
+    }
+    if (
+      formData.lowStockThreshold === '' ||
+      Number(formData.lowStockThreshold) < 0
+    ) {
+      missingFields.push('Low Alert');
+    }
+
+    if (missingFields.length > 0) {
+      setItemModalError(
+        `Please fill in all mandatory fields: ${missingFields.join(', ')}.`
+      );
+      return;
+    }
+
     const cleanStock = Math.max(0, Number(formData.stock) || 0);
     const cleanPrice = Math.max(0, Number(formData.price) || 0);
     const cleanThreshold = Math.max(0, Number(formData.lowStockThreshold) || 0);
@@ -1936,7 +2040,8 @@ export default function App() {
       name: formData.name.trim(),
       author: formData.category === 'Books' ? formData.author.trim() : '',
       category: formData.category,
-      subCategory: formData.subCategory || '',
+      subCategory:
+        formData.category === 'Books' ? '' : formData.subCategory || '',
       language: formData.category === 'Books' ? formData.language : 'N/A',
       price: cleanPrice,
       stock: cleanStock,
@@ -2996,12 +3101,14 @@ export default function App() {
                 onClick={() => {
                   setActiveTab('inventory');
                   setSelectedCategory(isActiveFilter ? 'All' : catStat.name);
+                  setSelectedSubCategories([]);
                 }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
                     setActiveTab('inventory');
                     setSelectedCategory(isActiveFilter ? 'All' : catStat.name);
+                    setSelectedSubCategories([]);
                   }
                 }}
                 className={`text-left border rounded-xl p-4 transition cursor-pointer flex flex-col justify-between ${
@@ -3012,7 +3119,21 @@ export default function App() {
               >
                 <div>
                   <div className="flex items-center justify-between gap-2 text-peacock/70 text-xs font-semibold uppercase">
-                    <span className="truncate">{catStat.name}</span>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="truncate">{catStat.name}</span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setInfoCategoryName(catStat.name);
+                        }}
+                        className="text-peacock/60 hover:text-saffron transition cursor-pointer shrink-0"
+                        title={`View ${catStat.name} sub-categories`}
+                        aria-label={`View ${catStat.name} sub-categories`}
+                      >
+                        <Info className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                     {isBookCat ? (
                       <BookOpen className="w-4 h-4 text-saffron shrink-0" />
                     ) : (
@@ -3145,7 +3266,7 @@ export default function App() {
         {/* TAB 1: INVENTORY LIST */}
         {activeTab === 'inventory' && (
           <div className="space-y-4">
-            {/* Search & Reset Filter Bar */}
+            {/* Search, All & Sub-Category Multi-Select Filter Bar */}
             <div className="flex items-center gap-2.5">
               <div className="relative flex-1">
                 <Search className="w-4 h-4 text-stone-400 absolute left-3.5 top-2.5" />
@@ -3162,16 +3283,116 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setSelectedCategory('All');
+                  setSelectedSubCategories([]);
                   setShowLowStockOnly(false);
+                  setIsSubCatFilterOpen(false);
                 }}
                 className={`px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition cursor-pointer ${
-                  selectedCategory === 'All' && !showLowStockOnly
+                  selectedCategory === 'All' &&
+                  selectedSubCategories.length === 0 &&
+                  !showLowStockOnly
                     ? 'bg-peacock text-white shadow-xs'
                     : 'bg-sandalwood text-peacock border border-gold/50 hover:bg-gold/30'
                 }`}
               >
                 All ({visibleItems.length})
               </button>
+
+              {/* Sub-Category Multi-Select Filter Button & Dropdown */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setIsSubCatFilterOpen((prev) => !prev)}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition cursor-pointer ${
+                    selectedSubCategories.length > 0
+                      ? 'bg-saffron text-white shadow-xs'
+                      : 'bg-sandalwood text-peacock border border-gold/50 hover:bg-gold/30'
+                  }`}
+                  title="Filter by sub-category"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+                  <span>Filter</span>
+                  {selectedSubCategories.length > 0 && (
+                    <span className="inline-flex items-center justify-center px-1.5 py-0.2 rounded-full bg-white text-saffronDark text-[10px] font-bold">
+                      {selectedSubCategories.length}
+                    </span>
+                  )}
+                </button>
+
+                {isSubCatFilterOpen && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-30"
+                      onClick={() => setIsSubCatFilterOpen(false)}
+                    />
+                    <div className="absolute right-0 mt-2 w-64 bg-cream border-2 border-gold rounded-xl shadow-xl z-40 overflow-hidden text-left">
+                      <div className="bg-peacock text-white px-3.5 py-2.5 flex items-center justify-between">
+                        <span className="text-xs font-bold uppercase tracking-wide">
+                          {selectedCategory === 'Books'
+                            ? 'Filter by Language'
+                            : 'Filter by Sub-Category'}
+                        </span>
+                        {selectedSubCategories.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedSubCategories([])}
+                            className="text-[11px] font-semibold text-gold hover:underline cursor-pointer"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="p-2 max-h-60 overflow-y-auto space-y-1">
+                        {filterableSubCategories.length === 0 ? (
+                          <p className="text-xs text-stone-500 text-center py-4 px-2">
+                            No sub-categories available for this selection.
+                          </p>
+                        ) : (
+                          filterableSubCategories.map((sub) => {
+                            const isChecked =
+                              selectedSubCategories.includes(sub);
+                            return (
+                              <label
+                                key={sub}
+                                className={`flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition ${
+                                  isChecked
+                                    ? 'bg-sandalwood text-peacock font-semibold'
+                                    : 'text-stone-700 hover:bg-stone-100'
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={isChecked}
+                                  onChange={() =>
+                                    setSelectedSubCategories((prev) =>
+                                      prev.includes(sub)
+                                        ? prev.filter((item) => item !== sub)
+                                        : [...prev, sub]
+                                    )
+                                  }
+                                  className="rounded border-stone-300 text-saffron focus:ring-saffron cursor-pointer"
+                                />
+                                <span className="truncate">{sub}</span>
+                              </label>
+                            );
+                          })
+                        )}
+                      </div>
+
+                      <div className="px-3 py-2 bg-sandalwood/60 border-t border-gold/40 flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => setIsSubCatFilterOpen(false)}
+                          className="px-3 py-1 rounded-md bg-peacock text-white text-xs font-semibold cursor-pointer"
+                        >
+                          Done
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
             </div>
 
             {/* Empty State */}
@@ -4129,45 +4350,14 @@ export default function App() {
                 </div>
               )}
 
-              <div>
-                <label className="block text-xs font-bold text-peacock uppercase mb-1">
-                  Item Name *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={formData.name}
-                  onChange={(e) =>
-                    setFormData({ ...formData, name: e.target.value })
-                  }
-                  placeholder="e.g. Bhagavad-gita As It Is or Tulsi Mala"
-                  className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-sm focus:outline-none focus:border-saffron"
-                />
-              </div>
-
-              {formData.category === 'Books' && (
-                <div>
-                  <label className="block text-xs font-bold text-peacock uppercase mb-1">
-                    Author
-                  </label>
-                  <input
-                    type="text"
-                    value={formData.author}
-                    onChange={(e) =>
-                      setFormData({ ...formData, author: e.target.value })
-                    }
-                    placeholder="e.g. Srila Prabhupada"
-                    className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-sm focus:outline-none focus:border-saffron"
-                  />
-                </div>
-              )}
-
+              {/* Top Row: Category & Sub-Category / Language */}
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-peacock uppercase mb-1">
-                    Category
+                    Category *
                   </label>
                   <select
+                    required
                     value={formData.category}
                     onChange={(e) =>
                       setFormData({
@@ -4189,9 +4379,10 @@ export default function App() {
                 {formData.category === 'Books' ? (
                   <div>
                     <label className="block text-xs font-bold text-peacock uppercase mb-1">
-                      Language
+                      Language *
                     </label>
                     <select
+                      required
                       value={formData.language}
                       onChange={(e) =>
                         setFormData({ ...formData, language: e.target.value })
@@ -4209,8 +4400,10 @@ export default function App() {
                   <div>
                     <label className="block text-xs font-bold text-peacock uppercase mb-1">
                       Sub-Category
+                      {availableSubCategories.length > 0 ? ' *' : ''}
                     </label>
                     <select
+                      required={availableSubCategories.length > 0}
                       value={formData.subCategory}
                       onChange={(e) =>
                         setFormData({
@@ -4235,6 +4428,40 @@ export default function App() {
                 )}
               </div>
 
+              <div>
+                <label className="block text-xs font-bold text-peacock uppercase mb-1">
+                  Item Name *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={formData.name}
+                  onChange={(e) =>
+                    setFormData({ ...formData, name: e.target.value })
+                  }
+                  placeholder="e.g. Bhagavad-gita As It Is or Tulsi Mala"
+                  className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-sm focus:outline-none focus:border-saffron"
+                />
+              </div>
+
+              {formData.category === 'Books' && (
+                <div>
+                  <label className="block text-xs font-bold text-peacock uppercase mb-1">
+                    Author *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={formData.author}
+                    onChange={(e) =>
+                      setFormData({ ...formData, author: e.target.value })
+                    }
+                    placeholder="e.g. Srila Prabhupada"
+                    className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-sm focus:outline-none focus:border-saffron"
+                  />
+                </div>
+              )}
+
               <div className="grid grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-peacock uppercase mb-1">
@@ -4255,11 +4482,12 @@ export default function App() {
 
                 <div>
                   <label className="block text-xs font-bold text-peacock uppercase mb-1">
-                    Price (₹)
+                    Price (₹) *
                   </label>
                   <input
                     type="number"
                     min="0"
+                    required
                     value={formData.price}
                     onChange={(e) =>
                       setFormData({ ...formData, price: e.target.value })
@@ -4271,11 +4499,12 @@ export default function App() {
 
                 <div>
                   <label className="block text-xs font-bold text-peacock uppercase mb-1">
-                    Low Alert
+                    Low Alert *
                   </label>
                   <input
                     type="number"
                     min="0"
+                    required
                     value={formData.lowStockThreshold}
                     onChange={(e) =>
                       setFormData({
@@ -4515,6 +4744,150 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* CATEGORY SUB-CATEGORIES INFO MODAL */}
+      {infoCategoryName &&
+        (() => {
+          const isBooks = infoCategoryName === 'Books';
+          const catItems = visibleItems.filter(
+            (i) => i.category === infoCategoryName
+          );
+
+          const subList = isBooks
+            ? Array.from(
+                new Set([
+                  ...LANGUAGES.filter((l) => l !== 'N/A'),
+                  ...catItems
+                    .map((i) => i.language)
+                    .filter((l) => l && l !== 'N/A'),
+                ])
+              ).map((lang) => ({ name: lang, details: '' }))
+            : (() => {
+                const configured =
+                  subCategoriesByCategory[infoCategoryName] || [];
+                const seenLower = new Set(
+                  configured.map((sc) => (sc.name || '').trim().toLowerCase())
+                );
+                const extraFromItems = [];
+                catItems.forEach((item) => {
+                  const sub = (item.subCategory || '').trim();
+                  if (sub && !seenLower.has(sub.toLowerCase())) {
+                    seenLower.add(sub.toLowerCase());
+                    extraFromItems.push({ name: sub, details: '' });
+                  }
+                });
+                return [...configured, ...extraFromItems];
+              })();
+
+          return (
+            <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+              <div className="bg-cream border-2 border-gold rounded-2xl w-full max-w-md shadow-2xl overflow-hidden text-left">
+                <div className="bg-peacock text-white px-5 py-3.5 flex items-center justify-between">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Info className="w-5 h-5 text-gold shrink-0" />
+                    <h2 className="font-bold text-base text-white truncate">
+                      {infoCategoryName} —{' '}
+                      {isBooks ? 'Languages' : 'Sub-Categories'}
+                    </h2>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setInfoCategoryName(null)}
+                    className="text-stone-300 hover:text-white cursor-pointer shrink-0"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                <div className="p-5 max-h-[70vh] overflow-y-auto space-y-3">
+                  {subList.length === 0 ? (
+                    <div className="p-5 rounded-xl bg-white border border-dashed border-gold/60 text-center space-y-2">
+                      <p className="text-sm font-medium text-stone-600">
+                        No sub-categories have been added for{' '}
+                        <span className="font-bold text-peacock">
+                          {infoCategoryName}
+                        </span>
+                        .
+                      </p>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const target = infoCategoryName;
+                            setInfoCategoryName(null);
+                            openCategoryModal(target);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-saffron hover:bg-saffronDark text-white text-xs font-semibold shadow-xs transition cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>Add Sub-Categories</span>
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    subList.map((sc) => {
+                      const matchingItems = catItems.filter((item) => {
+                        const val = isBooks ? item.language : item.subCategory;
+                        return (
+                          (val || '').trim().toLowerCase() ===
+                          (sc.name || '').trim().toLowerCase()
+                        );
+                      });
+                      const subStock = matchingItems.reduce(
+                        (sum, i) => sum + (Number(i.stock) || 0),
+                        0
+                      );
+
+                      return (
+                        <div
+                          key={sc.name}
+                          className="p-3.5 rounded-xl bg-white border border-gold/40 flex items-start justify-between gap-3"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <p className="font-bold text-stone-900 text-sm">
+                              {sc.name}
+                            </p>
+                            {sc.details && (
+                              <p className="text-xs text-stone-600 mt-1 leading-relaxed">
+                                {sc.details}
+                              </p>
+                            )}
+                          </div>
+
+                          <div className="text-right shrink-0">
+                            <span className="inline-block text-xs font-bold px-2.5 py-0.5 rounded-md bg-sandalwood text-peacock">
+                              {subStock} in stock
+                            </span>
+                            <p className="text-[11px] text-stone-500 mt-1">
+                              {matchingItems.length}{' '}
+                              {isBooks
+                                ? matchingItems.length === 1
+                                  ? 'title'
+                                  : 'titles'
+                                : matchingItems.length === 1
+                                ? 'item'
+                                : 'items'}
+                            </p>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                <div className="px-5 py-3 bg-sandalwood/60 border-t border-gold/40 flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setInfoCategoryName(null)}
+                    className="px-4 py-1.5 rounded-lg bg-peacock text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
 
       {/* DELETE CATEGORY CONFIRMATION MODAL */}
       {isAdmin && categoryToDelete && (
