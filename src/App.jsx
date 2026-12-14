@@ -81,6 +81,9 @@ const LANGUAGES = [
   'Sanskrit',
   'Bengali',
   'Gujarati',
+  'Marathi',
+  'Telugu',
+  'Tamil',
   'N/A',
 ];
 
