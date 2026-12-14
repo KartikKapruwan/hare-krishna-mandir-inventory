@@ -202,13 +202,13 @@ export default function App() {
   const [itemModalError, setItemModalError] = useState('');
   const [formData, setFormData] = useState({
     name: '',
-    author: '',
+    author: 'Srila Prabhupada',
     category: 'Books',
     subCategory: '',
     language: 'Hindi',
-    price: '',
-    stock: '',
-    lowStockThreshold: '',
+    price: 0,
+    stock: 0,
+    lowStockThreshold: 0,
   });
 
   // Update Sales Modal State
@@ -1971,21 +1971,21 @@ export default function App() {
         category: item.category || defaultCat,
         subCategory: item.subCategory || '',
         language: item.language || 'Hindi',
-        price: item.price ?? '',
-        stock: item.stock ?? '',
-        lowStockThreshold: item.lowStockThreshold ?? '',
+        price: item.price ?? 0,
+        stock: item.stock ?? 0,
+        lowStockThreshold: item.lowStockThreshold ?? 0,
       });
     } else {
       setEditingItem(null);
       setFormData({
         name: '',
-        author: '',
+        author: defaultCat === 'Books' ? 'Srila Prabhupada' : '',
         category: defaultCat,
         subCategory: '',
         language: 'Hindi',
-        price: '',
-        stock: '',
-        lowStockThreshold: '',
+        price: 0,
+        stock: 0,
+        lowStockThreshold: 0,
       });
     }
     setIsModalOpen(true);
@@ -4359,13 +4359,18 @@ export default function App() {
                   <select
                     required
                     value={formData.category}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const nextCat = e.target.value;
                       setFormData({
                         ...formData,
-                        category: e.target.value,
+                        category: nextCat,
                         subCategory: '',
-                      })
-                    }
+                        author:
+                          nextCat === 'Books'
+                            ? formData.author.trim() || 'Srila Prabhupada'
+                            : '',
+                      });
+                    }}
                     className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-sm focus:outline-none focus:border-saffron"
                   >
                     {categories.map((c) => (
